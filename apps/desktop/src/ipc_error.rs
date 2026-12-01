@@ -66,6 +66,22 @@ impl IpcError {
         }
     }
 
+    /// A caller-supplied observation document rejected at the shared document
+    /// boundary.
+    ///
+    /// The boundary message (`araiguma_core::parse_snapshot_document`) can
+    /// embed caller-supplied fragments — a rejected static note, a rejected
+    /// error code, or a serde type error that echoes the offending value — so
+    /// it is never copied into `detail`. Only a leading JSON path (punctuation
+    /// and indices only) or a fixed category survives (Stage A1 follow-up
+    /// A1-6).
+    pub fn rejected_document(raw: &str) -> Self {
+        Self::invalid_request_with_detail(
+            "The supplied snapshot document was rejected at the document boundary.",
+            safe_validation_detail(raw),
+        )
+    }
+
     /// A generic internal failure with a safe message.
     pub fn internal_error() -> Self {
         IpcError {
@@ -127,11 +143,92 @@ impl IpcError {
     pub fn from_boundary(raw: &str) -> Self {
         if raw.starts_with("shutdownInProgress:") {
             Self::shutdown_in_progress()
-        } else if let Some(detail) = raw.strip_prefix("invalidRequest:") {
-            Self::invalid_request_with_detail("The request was rejected.", detail.trim())
+        } else if raw.starts_with("invalidRequest:") {
+            // The trailing boundary text is engine/caller controlled and is
+            // not safe validation context, so it is dropped rather than copied
+            // into `detail` (Stage A1 follow-up A1-6).
+            Self::invalid_request("The request was rejected.")
         } else {
             Self::internal_error()
         }
+    }
+}
+
+/// Reduce a raw document-boundary rejection to a safe `detail` string.
+///
+/// Derives `detail` only from a leading JSON path (fixed punctuation and
+/// indices) or a fixed category, so a rejected document can never echo
+/// caller-controlled text back through IPC (Stage A1 follow-up A1-6).
+fn safe_validation_detail(raw: &str) -> String {
+    // Provenance/validation messages arrive prefixed by
+    // `parse_snapshot_document`; strip it so a path-led message is recognized.
+    let message = raw
+        .strip_prefix("invalid snapshot document: ")
+        .unwrap_or(raw)
+        .trim();
+    if let Some(path) = leading_json_path(message) {
+        return format!("{path} was rejected");
+    }
+    if message.starts_with("schemaVersion ")
+        || message.starts_with("unsupported snapshot schemaVersion ")
+    {
+        return "schemaVersion is missing, unsupported, or invalid".to_string();
+    }
+    // Anything else (notably serde errors, which can print caller values) is
+    // reported without any of the raw text.
+    "the document did not satisfy the snapshot schema".to_string()
+}
+
+/// The leading JSON path of a validation message, if it begins with one.
+///
+/// Only `$`, `.identifier`, and `[digits]` segments are accepted, so the
+/// returned slice contains fixed punctuation and indices but no
+/// caller-supplied values. Returns `None` when no complete segment is present.
+fn leading_json_path(message: &str) -> Option<&str> {
+    let bytes = message.as_bytes();
+    if bytes.first() != Some(&b'$') {
+        return None;
+    }
+    let mut index = 1;
+    loop {
+        match bytes.get(index) {
+            Some(b'.') => {
+                let start = index + 1;
+                let mut end = start;
+                while let Some(byte) = bytes.get(end) {
+                    if byte.is_ascii_alphanumeric() || *byte == b'_' {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if end == start {
+                    break;
+                }
+                index = end;
+            }
+            Some(b'[') => {
+                let start = index + 1;
+                let mut end = start;
+                while let Some(byte) = bytes.get(end) {
+                    if byte.is_ascii_digit() {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if end == start || bytes.get(end) != Some(&b']') {
+                    break;
+                }
+                index = end + 1;
+            }
+            _ => break,
+        }
+    }
+    if index == 1 {
+        None
+    } else {
+        Some(&message[..index])
     }
 }
 
@@ -172,10 +269,8 @@ mod tests {
         let invalid =
             IpcError::from_boundary("invalidRequest: unknown subscription id araiguma-sub-9");
         assert_eq!(invalid.code, IpcErrorCode::InvalidRequest);
-        assert_eq!(
-            invalid.detail.as_deref(),
-            Some("unknown subscription id araiguma-sub-9")
-        );
+        // The caller-supplied boundary text is dropped, not copied to detail.
+        assert!(invalid.detail.is_none());
         assert_eq!(
             IpcError::from_boundary("internalError: something").code,
             IpcErrorCode::InternalError
@@ -211,5 +306,107 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rejected_documents_keep_only_a_safe_path_in_detail() {
+        let error = IpcError::rejected_document(
+            "$.interfaces[0].sources is empty — every observation must name at least one \
+             provider that actually supplied it",
+        );
+        assert_eq!(error.code, IpcErrorCode::InvalidRequest);
+        assert_eq!(
+            error.detail.as_deref(),
+            Some("$.interfaces[0].sources was rejected")
+        );
+    }
+
+    #[test]
+    fn rejected_notes_do_not_echo_the_caller_supplied_note() {
+        // `validate_notes` prints the offending note with `{note:?}`.
+        let secret = "caller-supplied-secret-note";
+        let raw = format!("$.providers[0].notes[2] is not a permitted static note: {secret:?}");
+        let error = IpcError::rejected_document(&raw);
+        let detail = error.detail.as_deref().unwrap_or_default();
+        assert_eq!(detail, "$.providers[0].notes[2] was rejected");
+        assert!(!detail.contains(secret));
+        assert!(!error.message.contains(secret));
+    }
+
+    #[test]
+    fn rejected_error_codes_do_not_echo_the_caller_supplied_code() {
+        // `validate_failed_codes` prints the offending error with `{error:?}`.
+        let secret = "leaked-dbus-error-text";
+        let raw = format!(
+            "$.providers[0].sections[3].outcome.error is not a permitted sanitized code: {secret:?}"
+        );
+        let error = IpcError::rejected_document(&raw);
+        let detail = error.detail.as_deref().unwrap_or_default();
+        assert_eq!(
+            detail,
+            "$.providers[0].sections[3].outcome.error was rejected"
+        );
+        assert!(!detail.contains(secret));
+        assert!(!error.message.contains(secret));
+    }
+
+    #[test]
+    fn a_serde_type_error_never_echoes_the_rejected_value() {
+        // serde_json renders the offending value (for example a caller MAC or
+        // SSID string supplied where a sequence was expected).
+        let secret = "52:54:00:aa:bb:cc";
+        let raw = format!(
+            "invalid snapshot document: invalid type: string {secret:?}, expected a sequence \
+             at line 1 column 42"
+        );
+        let error = IpcError::rejected_document(&raw);
+        let detail = error.detail.as_deref().unwrap_or_default();
+        assert_eq!(detail, "the document did not satisfy the snapshot schema");
+        assert!(!detail.contains(secret));
+        assert!(!error.message.contains(secret));
+    }
+
+    #[test]
+    fn an_unsupported_schema_version_is_reported_without_the_supplied_number() {
+        let error = IpcError::rejected_document(
+            "unsupported snapshot schemaVersion 9999 (this build reads 4 documents)",
+        );
+        assert_eq!(
+            error.detail.as_deref(),
+            Some("schemaVersion is missing, unsupported, or invalid")
+        );
+    }
+
+    #[test]
+    fn a_missing_schema_version_uses_the_fixed_category() {
+        let error = IpcError::rejected_document(
+            "invalid snapshot document: schemaVersion must be a non-negative integer",
+        );
+        assert_eq!(
+            error.detail.as_deref(),
+            Some("schemaVersion is missing, unsupported, or invalid")
+        );
+    }
+
+    #[test]
+    fn a_non_path_led_message_falls_back_to_a_fixed_category() {
+        // The v1 ambiguity message is not path-led; it must not be echoed.
+        let error = IpcError::rejected_document(
+            "invalid snapshot at $.interfaces[0].macAddress: null is ambiguous in schema v1",
+        );
+        assert_eq!(
+            error.detail.as_deref(),
+            Some("the document did not satisfy the snapshot schema")
+        );
+    }
+
+    #[test]
+    fn a_lone_root_has_no_useful_path() {
+        assert!(leading_json_path("$").is_none());
+        assert!(leading_json_path("$.").is_none());
+        assert!(leading_json_path("not a path").is_none());
+        assert_eq!(leading_json_path("$.a[10].b rest"), Some("$.a[10].b"));
+        assert_eq!(leading_json_path("$.is"), Some("$.is"));
+        assert_eq!(leading_json_path("$[0]"), Some("$[0]"));
     }
 }

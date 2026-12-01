@@ -330,6 +330,115 @@ describe('desktop live mode', () => {
     expect(dataSource.liveUnavailable).not.toMatch(/\[object Object\]/);
   });
 
+  it('uses a code-less object message without stringifying the object', async () => {
+    // A1-5: an object-shaped rejection with no `code` but a usable `message`
+    // must be reported by that message, never as `[object Object]`.
+    tauri.invoke.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'get_snapshot':
+          return structuredClone(snapshotResponse);
+        case 'get_topology':
+          return structuredClone(topologyResponse);
+        case 'subscribe_watch':
+          throw { message: 'A code-less but descriptive failure.' };
+        case 'unsubscribe_watch':
+          return null;
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    await initLiveMode();
+
+    expect(dataSource.liveWatchState).toBe('failed');
+    expect(dataSource.liveUnavailable).toMatch(/a code-less but descriptive failure/i);
+    expect(dataSource.liveUnavailable).not.toMatch(/\[object Object\]/);
+  });
+
+  it('uses a fixed safe fallback for an empty object rejection', async () => {
+    // A1-5: the exact audited case — a code-less, message-less object — must
+    // not become `[object Object]`.
+    tauri.invoke.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'get_snapshot':
+          return structuredClone(snapshotResponse);
+        case 'get_topology':
+          return structuredClone(topologyResponse);
+        case 'subscribe_watch':
+          throw {};
+        case 'unsubscribe_watch':
+          return null;
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    await initLiveMode();
+
+    expect(dataSource.liveWatchState).toBe('failed');
+    expect(dataSource.liveUnavailable).toMatch(/the request failed/i);
+    expect(dataSource.liveUnavailable).not.toMatch(/\[object Object\]/);
+  });
+
+  it('survives a throwing getter on a rejected object', async () => {
+    // A1-5: reading `message`/`code` must not propagate a hostile getter.
+    tauri.invoke.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'get_snapshot':
+          return structuredClone(snapshotResponse);
+        case 'get_topology':
+          return structuredClone(topologyResponse);
+        case 'subscribe_watch':
+          throw Object.defineProperty({}, 'message', {
+            enumerable: true,
+            get() {
+              throw new Error('hostile getter');
+            },
+          });
+        case 'unsubscribe_watch':
+          return null;
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    await initLiveMode();
+
+    expect(dataSource.liveWatchState).toBe('failed');
+    expect(dataSource.liveUnavailable).toMatch(/the request failed/i);
+    expect(dataSource.liveUnavailable).not.toMatch(/\[object Object\]/);
+    expect(dataSource.liveUnavailable).not.toMatch(/hostile getter/);
+  });
+
+  it('never renders the structured detail field', async () => {
+    // A1-6: `detail` is validation context, not a display channel. Even when
+    // present it must not reach user-facing error text.
+    tauri.invoke.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'get_snapshot':
+          return structuredClone(snapshotResponse);
+        case 'get_topology':
+          return structuredClone(topologyResponse);
+        case 'subscribe_watch':
+          throw {
+            code: 'invalidRequest',
+            message: 'The supplied snapshot document was rejected at the document boundary.',
+            detail: 'SENSITIVE_DETAIL_MARKER',
+          };
+        case 'unsubscribe_watch':
+          return null;
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    await initLiveMode();
+
+    expect(dataSource.liveWatchState).toBe('failed');
+    expect(dataSource.liveUnavailable).toMatch(/rejected at the document boundary/i);
+    expect(dataSource.liveUnavailable).not.toMatch(/SENSITIVE_DETAIL_MARKER/);
+  });
+
   it('marks a confirmed pair stale when the event monitor disconnects', async () => {
     await initLiveMode();
     const confirmedTimestamp = dataSource.live?.timestampMs;

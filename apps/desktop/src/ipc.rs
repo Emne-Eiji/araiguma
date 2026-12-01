@@ -9,8 +9,9 @@
 //!
 //! `get_topology` with a caller-supplied snapshot validates the document at
 //! the shared Rust boundary first (document 04 §5) and rejects invalid input
-//! with the path-qualified reason in `IpcError.detail`. `unsubscribe_watch`
-//! with an unknown id returns an `invalidRequest` error.
+//! with only safe validation context (a JSON path or a fixed category) in
+//! `IpcError.detail` — never raw caller values. `unsubscribe_watch` with an
+//! unknown id returns an `invalidRequest` error.
 //!
 //! Command failures use the typed `IpcError { code, message, detail? }`
 //! contract (document 04 §9; see the `ipc_error` module). The stable codes are
@@ -49,12 +50,9 @@ pub async fn get_topology(
     state.ensure_running()?;
     validate_source(source.as_deref())?;
     let document = match snapshot {
-        Some(value) => parse_snapshot_document(value).map_err(|error| {
-            IpcError::invalid_request_with_detail(
-                "The supplied snapshot document was rejected at the document boundary.",
-                error,
-            )
-        })?,
+        Some(value) => {
+            parse_snapshot_document(value).map_err(|error| IpcError::rejected_document(&error))?
+        }
         None => state
             .engine
             .lock()
@@ -351,15 +349,83 @@ mod tests {
             "providers": []
         });
         let reason = parse_snapshot_document(invalid).expect_err("empty provenance rejected");
-        let error = IpcError::invalid_request_with_detail(
-            "The supplied snapshot document was rejected at the document boundary.",
-            reason,
-        );
+        let error = IpcError::rejected_document(&reason);
         assert_eq!(error.code, IpcErrorCode::InvalidRequest);
-        assert!(error
-            .detail
-            .as_deref()
-            .unwrap_or_default()
-            .contains("$.interfaces[0].sources is empty"));
+        assert_eq!(
+            error.detail.as_deref(),
+            Some("$.interfaces[0].sources was rejected")
+        );
+    }
+
+    #[test]
+    fn rejected_documents_never_echo_caller_values_through_ipc() {
+        // A v4 document whose NetworkManager report carries an unpermitted,
+        // caller-chosen note must be rejected without echoing that value in
+        // the error's `message` or `detail` (A1-6).
+        let secret = "caller-supplied-secret-note";
+        let invalid = json!({
+            "schemaVersion": 4,
+            "timestampMs": 1,
+            "interfaces": [],
+            "addresses": [],
+            "routes": [],
+            "providers": [{
+                "provider": "networkManager",
+                "state": "available",
+                "sections": [
+                    {"section": "interfaces", "outcome": {"kind": "unsupported"}},
+                    {"section": "addressesV4", "outcome": {"kind": "unsupported"}},
+                    {"section": "addressesV6", "outcome": {"kind": "unsupported"}},
+                    {"section": "routesV4", "outcome": {"kind": "unsupported"}},
+                    {"section": "routesV6", "outcome": {"kind": "unsupported"}},
+                    {"section": "dns", "outcome": {"kind": "unsupported"}},
+                    {"section": "connections", "outcome": {"kind": "observed", "count": 0}}
+                ],
+                "notes": [secret]
+            }]
+        });
+        let reason = parse_snapshot_document(invalid).expect_err("unpermitted note rejected");
+        // Sanity: the raw boundary message does embed the caller value.
+        assert!(
+            reason.contains(secret),
+            "boundary message did not include the note"
+        );
+
+        let error = IpcError::rejected_document(&reason);
+        assert_eq!(error.code, IpcErrorCode::InvalidRequest);
+        assert_eq!(
+            error.detail.as_deref(),
+            Some("$.providers[0].notes[0] was rejected")
+        );
+
+        // The serialized payload must not carry the caller value in *any*
+        // field, not merely in `detail`.
+        let serialized = serde_json::to_string(&error).expect("serialize error");
+        assert!(
+            !serialized.contains(secret),
+            "serialized IPC error leaked the caller value: {serialized}"
+        );
+    }
+
+    #[test]
+    fn adversarial_serde_input_is_not_echoed() {
+        // A caller string supplied where a sequence is expected makes serde
+        // print the offending value; the sanitized detail must not carry it.
+        let secret = "52:54:00:de:ad:be";
+        let invalid = json!({
+            "schemaVersion": 4,
+            "timestampMs": 1,
+            "interfaces": secret,
+            "addresses": [],
+            "routes": [],
+            "providers": []
+        });
+        let reason = parse_snapshot_document(invalid).expect_err("wrong interface type rejected");
+        let error = IpcError::rejected_document(&reason);
+        let serialized = serde_json::to_string(&error).expect("serialize error");
+        assert!(
+            !serialized.contains(secret),
+            "serialized IPC error leaked the caller value: {serialized}"
+        );
     }
 }

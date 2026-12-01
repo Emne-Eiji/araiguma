@@ -104,13 +104,29 @@ export interface IpcError {
  * unknown/future `code` is tolerated — its `message` is shown, or a generic
  * safe fallback is used — so a new backend code can never crash the frontend
  * or block teardown. This bridge is transitional and is not kept indefinitely.
+ *
+ * Any object-shaped rejection without a usable `message` yields a fixed safe
+ * fallback; it is never stringified, so `[object Object]` cannot reach the
+ * user (Stage A1 follow-up A1-5). `detail` is never read here: it is
+ * validation context for logs, not a display channel.
  */
 function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
-  if (typeof error === 'object' && error !== null && 'code' in error) {
-    const { code, message } = error as { code: unknown; message?: unknown };
-    if (typeof message === 'string' && message.length > 0) return message;
-    return `The request failed (${String(code)}).`;
+  if (typeof error === 'string') return error;
+  if (typeof error === 'object' && error !== null) {
+    // Read the structured fields defensively: a hostile or exotic object can
+    // define a throwing getter, and an object may legitimately omit both
+    // fields. Neither case may degrade to `[object Object]`.
+    try {
+      const { code, message } = error as { code?: unknown; message?: unknown };
+      if (typeof message === 'string' && message.length > 0) return message;
+      if (typeof code === 'string' && code.length > 0) {
+        return `The request failed (${code}).`;
+      }
+    } catch {
+      // Fall through to the fixed safe fallback.
+    }
+    return 'The request failed.';
   }
   return String(error);
 }
