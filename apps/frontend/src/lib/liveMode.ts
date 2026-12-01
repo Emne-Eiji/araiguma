@@ -88,8 +88,30 @@ export function isDesktopRuntime(): boolean {
   }
 }
 
+/** Structured IPC command failure (WO-10 Stage A1; document 04 §9). */
+export interface IpcError {
+  code: string;
+  message: string;
+  detail?: string;
+}
+
+/**
+ * Normalize a command failure to a safe, displayable sentence.
+ *
+ * Transitional bridge (WO-10 Stage A1): the backend now rejects with a
+ * structured `{ code, message, detail? }` object, but legacy transports may
+ * still reject with a bare string or an `Error`. All three are accepted. An
+ * unknown/future `code` is tolerated — its `message` is shown, or a generic
+ * safe fallback is used — so a new backend code can never crash the frontend
+ * or block teardown. This bridge is transitional and is not kept indefinitely.
+ */
 function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const { code, message } = error as { code: unknown; message?: unknown };
+    if (typeof message === 'string' && message.length > 0) return message;
+    return `The request failed (${String(code)}).`;
+  }
   return String(error);
 }
 

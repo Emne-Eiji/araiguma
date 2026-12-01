@@ -9,23 +9,35 @@
 //!
 //! `get_topology` with a caller-supplied snapshot validates the document at
 //! the shared Rust boundary first (document 04 §5) and rejects invalid input
-//! with a path-qualified reason. `unsubscribe_watch` with an unknown id
-//! returns `invalidRequest` naming the id (document 04 lifecycle).
+//! with the path-qualified reason in `IpcError.detail`. `unsubscribe_watch`
+//! with an unknown id returns an `invalidRequest` error.
 //!
-//! Stage 1 deviation: command errors are plain strings, not the typed
-//! `{ code, message, detail? }` object in document 04 §9. The bundled
-//! frontend consumes only the message; typed errors remain deferred.
+//! Command failures use the typed `IpcError { code, message, detail? }`
+//! contract (document 04 §9; see the `ipc_error` module). The stable codes are
+//! `invalidRequest`, `internalError`, and `shutdownInProgress`. Observation
+//! outcomes — an unavailable, unsupported, or failed *provider* — are NOT IPC
+//! errors and remain inside the observation documents. The bundled frontend
+//! consumes the structured error and, transitionally, still tolerates the
+//! legacy string form (WO-10 Stage A1).
 
 use araiguma_core::{build_topology, parse_snapshot_document, NetworkSnapshot, TopologyDocument};
+use araiguma_engine::Envelope;
 use tauri::{Manager, State, WebviewWindow};
 
 use crate::driver;
+use crate::ipc_error::IpcError;
 use crate::state::{AppState, MonitoringStatus};
 
 #[tauri::command]
-pub async fn get_snapshot(state: State<'_, AppState>) -> Result<NetworkSnapshot, String> {
+pub async fn get_snapshot(state: State<'_, AppState>) -> Result<NetworkSnapshot, IpcError> {
     state.ensure_running()?;
-    state.engine.lock().await.snapshot_document().await
+    state
+        .engine
+        .lock()
+        .await
+        .snapshot_document()
+        .await
+        .map_err(|raw| IpcError::from_boundary(&raw))
 }
 
 #[tauri::command]
@@ -33,39 +45,42 @@ pub async fn get_topology(
     state: State<'_, AppState>,
     source: Option<String>,
     snapshot: Option<serde_json::Value>,
-) -> Result<TopologyDocument, String> {
+) -> Result<TopologyDocument, IpcError> {
     state.ensure_running()?;
     validate_source(source.as_deref())?;
     let document = match snapshot {
-        Some(value) => {
-            parse_snapshot_document(value).map_err(|error| format!("invalidRequest: {error}"))?
-        }
-        None => state.engine.lock().await.snapshot_document().await?,
+        Some(value) => parse_snapshot_document(value).map_err(|error| {
+            IpcError::invalid_request_with_detail(
+                "The supplied snapshot document was rejected at the document boundary.",
+                error,
+            )
+        })?,
+        None => state
+            .engine
+            .lock()
+            .await
+            .snapshot_document()
+            .await
+            .map_err(|raw| IpcError::from_boundary(&raw))?,
     };
     Ok(build_topology(&document))
 }
 
-fn validate_source(source: Option<&str>) -> Result<(), String> {
+fn validate_source(source: Option<&str>) -> Result<(), IpcError> {
     match source {
         None | Some("current") => Ok(()),
-        Some(other) => Err(format!(
-            "invalidRequest: source must be \"current\" when no snapshot is supplied, got {other:?}"
-        )),
+        Some(other) => Err(IpcError::invalid_request(format!(
+            "`source` must be \"current\" when no snapshot is supplied, got {other:?}."
+        ))),
     }
 }
 
-fn monitoring_readiness_error(status: MonitoringStatus) -> Option<String> {
+fn monitoring_readiness_error(status: MonitoringStatus) -> Option<IpcError> {
     match status {
         MonitoringStatus::Running => None,
-        MonitoringStatus::Starting => {
-            Some("internalError: live monitoring is still starting".to_string())
-        }
-        MonitoringStatus::Degraded(reason) => {
-            Some(format!("internalError: live monitoring degraded: {reason}"))
-        }
-        MonitoringStatus::Unavailable(reason) => Some(format!(
-            "internalError: live monitoring unavailable: {reason}"
-        )),
+        MonitoringStatus::Starting => Some(IpcError::monitoring_starting()),
+        MonitoringStatus::Degraded(_) => Some(IpcError::monitoring_degraded()),
+        MonitoringStatus::Unavailable(_) => Some(IpcError::monitoring_unavailable()),
     }
 }
 
@@ -75,40 +90,53 @@ pub struct SubscribeWatchResponse {
     pub subscription_id: String,
 }
 
-#[tauri::command]
-pub async fn subscribe_watch(window: WebviewWindow) -> Result<SubscribeWatchResponse, String> {
-    let state = window.app_handle().state::<AppState>().inner().clone();
+/// Register a live subscription only when the monitor is ready, re-checking
+/// after registration. On any failure the registration is removed again, so a
+/// rejected subscription never leaves an active registration or pump.
+async fn admit_watch_subscription(
+    state: &AppState,
+) -> Result<(String, futures::channel::mpsc::UnboundedReceiver<Envelope>), IpcError> {
     state.ensure_running()?;
-    // Do not present a one-shot snapshot as a live subscription when the
-    // network monitor failed to start. The frontend receives this rejection
-    // and can show its truthful unavailable/stale state.
     state.wait_for_monitoring().await?;
-    // Monitoring readiness may have taken long enough for shutdown to
-    // begin. Recheck before registering a subscription, and check again
-    // after registration so a shutdown race cannot return a live watch.
+    // Monitoring readiness may have taken long enough for shutdown to begin.
     state.ensure_running()?;
-    let (id, rx) = state.engine.lock().await.subscribe_and_snapshot().await?;
-    // Start forwarding immediately. If monitoring degrades between the
-    // first readiness check and registration, the health fact must reach
-    // the webview rather than waiting behind the command response.
+    let (id, rx) = state
+        .engine
+        .lock()
+        .await
+        .subscribe_and_snapshot()
+        .await
+        .map_err(|raw| IpcError::from_boundary(&raw))?;
+    recheck_and_abort_on_failure(state, &id).await?;
+    Ok((id, rx))
+}
+
+/// Re-check admission after registration. If the session has begun shutting
+/// down, or monitoring degraded between the readiness wait and registration,
+/// the just-created registration is removed so no orphan survives the rejected
+/// command (and no delivery task is started).
+async fn recheck_and_abort_on_failure(state: &AppState, id: &str) -> Result<(), IpcError> {
+    // Shutdown takes precedence over monitor health so a shutdown race reports
+    // `shutdownInProgress`, not a monitor-state error.
+    let failure = state
+        .ensure_running()
+        .err()
+        .or_else(|| monitoring_readiness_error(state.monitoring_status()));
+    if let Some(error) = failure {
+        let mut engine = state.engine.lock().await;
+        let _ = engine.unsubscribe(id);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn subscribe_watch(window: WebviewWindow) -> Result<SubscribeWatchResponse, IpcError> {
+    let state = window.app_handle().state::<AppState>().inner().clone();
+    let (id, rx) = admit_watch_subscription(&state).await?;
+    // Start forwarding only after admission succeeded: a rejected subscription
+    // never spawns a pump.
     driver::pump(window, state.engine.clone(), id.clone(), rx);
-    // Recheck monitoring immediately after registration. If the event stream
-    // degraded between the first readiness check and registration, do not
-    // hold the command (and therefore the subscription id) pending until an
-    // eventual recovery: the frontend must be able to cancel a watch during
-    // an outage. The subscription is removed now and the command reports the
-    // truthful degraded/unavailable state.
-    let readiness_error = monitoring_readiness_error(state.monitoring_status());
-    if let Some(error) = readiness_error {
-        let mut engine = state.engine.lock().await;
-        let _ = engine.unsubscribe(&id);
-        return Err(error);
-    }
-    if let Err(error) = state.ensure_running() {
-        let mut engine = state.engine.lock().await;
-        let _ = engine.unsubscribe(&id);
-        return Err(error);
-    }
     Ok(SubscribeWatchResponse {
         subscription_id: id,
     })
@@ -118,23 +146,41 @@ pub async fn subscribe_watch(window: WebviewWindow) -> Result<SubscribeWatchResp
 pub async fn unsubscribe_watch(
     state: State<'_, AppState>,
     subscription_id: String,
-) -> Result<(), String> {
+) -> Result<(), IpcError> {
     state.ensure_running()?;
-    state.engine.lock().await.unsubscribe(&subscription_id)?;
+    state
+        .engine
+        .lock()
+        .await
+        .unsubscribe(&subscription_id)
+        .map_err(|_| {
+            IpcError::invalid_request("The subscription id is not valid for this session.")
+        })?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc_error::IpcErrorCode;
+    use crate::paths::XdgPaths;
     use serde_json::json;
+    use std::path::PathBuf;
+
+    fn state() -> AppState {
+        AppState::new(XdgPaths {
+            config_dir: PathBuf::from("/tmp/config/araiguma"),
+            state_dir: PathBuf::from("/tmp/state/araiguma"),
+        })
+    }
 
     #[test]
     fn only_current_is_a_valid_source_without_a_snapshot() {
         assert!(validate_source(None).is_ok());
         assert!(validate_source(Some("current")).is_ok());
         let error = validate_source(Some("file")).expect_err("unknown source rejected");
-        assert!(error.starts_with("invalidRequest:"));
+        assert_eq!(error.code, IpcErrorCode::InvalidRequest);
+        assert!(error.message.contains("source"));
     }
 
     #[test]
@@ -144,7 +190,103 @@ mod tests {
             "the event stream disconnected".to_string(),
         ))
         .expect("degraded monitoring rejects the registration");
-        assert!(error.starts_with("internalError: live monitoring degraded:"));
+        assert_eq!(error.code, IpcErrorCode::InternalError);
+        assert!(error.message.contains("degraded"));
+        // The raw monitor reason is not surfaced.
+        assert!(!error.message.contains("event stream disconnected"));
+    }
+
+    #[tokio::test]
+    async fn a_degraded_monitor_rejects_a_watch_without_registering_a_subscriber() {
+        let state = state();
+        state.set_monitoring_status(MonitoringStatus::Degraded(
+            "the netlink event stream disconnected".to_string(),
+        ));
+
+        let error = admit_watch_subscription(&state)
+            .await
+            .expect_err("degraded monitoring rejects the watch");
+
+        assert_eq!(error.code, IpcErrorCode::InternalError);
+        assert!(error.message.contains("degraded"));
+        assert_eq!(
+            state.engine.lock().await.subscriber_count(),
+            0,
+            "a rejected subscription must not leave a registration behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_monitor_rejects_a_watch_without_registering_a_subscriber() {
+        let state = state();
+        state.set_monitoring_status(MonitoringStatus::Unavailable(
+            "the netlink monitor could not start".to_string(),
+        ));
+
+        let error = admit_watch_subscription(&state)
+            .await
+            .expect_err("unavailable monitoring rejects the watch");
+
+        assert_eq!(error.code, IpcErrorCode::InternalError);
+        assert!(error.message.contains("unavailable"));
+        assert_eq!(state.engine.lock().await.subscriber_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_shutting_down_session_rejects_a_watch_without_registering() {
+        let state = state();
+        state.set_monitoring_status(MonitoringStatus::Running);
+        state.begin_shutdown();
+
+        let error = admit_watch_subscription(&state)
+            .await
+            .expect_err("shutdown rejects the watch");
+
+        assert_eq!(error.code, IpcErrorCode::ShutdownInProgress);
+        assert_eq!(state.engine.lock().await.subscriber_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_post_registration_degradation_removes_the_registration() {
+        let state = state();
+        state.set_monitoring_status(MonitoringStatus::Running);
+        // Register as the command does, then let the monitor degrade before
+        // the command's post-registration readiness re-check.
+        let (id, _rx) = state
+            .engine
+            .lock()
+            .await
+            .subscribe_and_snapshot()
+            .await
+            .expect("register");
+        assert_eq!(state.engine.lock().await.subscriber_count(), 1);
+
+        state.set_monitoring_status(MonitoringStatus::Degraded(
+            "the netlink event stream disconnected".to_string(),
+        ));
+        let error = recheck_and_abort_on_failure(&state, &id)
+            .await
+            .expect_err("degraded monitoring aborts the registration");
+
+        assert_eq!(error.code, IpcErrorCode::InternalError);
+        assert_eq!(
+            state.engine.lock().await.subscriber_count(),
+            0,
+            "a rejected subscription must not leave a registration behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ready_monitor_admits_a_watch() {
+        let state = state();
+        state.set_monitoring_status(MonitoringStatus::Running);
+
+        let (id, _rx) = admit_watch_subscription(&state)
+            .await
+            .expect("ready monitoring admits the watch");
+
+        assert!(id.starts_with("araiguma-sub-"));
+        assert_eq!(state.engine.lock().await.subscriber_count(), 1);
     }
 
     #[test]
@@ -188,5 +330,36 @@ mod tests {
         let snapshot = parse_snapshot_document(valid).expect("valid snapshot");
         let topology = build_topology(&snapshot);
         assert!(topology.nodes.is_empty());
+    }
+
+    #[test]
+    fn rejected_documents_carry_safe_validation_detail() {
+        // Mirrors the `get_topology` mapping without a live Tauri State.
+        let invalid = json!({
+            "schemaVersion": 3,
+            "timestampMs": 1,
+            "interfaces": [{
+                "ifindex": 2,
+                "name": "eth0",
+                "kind": "ethernet",
+                "macAddress": "52:54:00:aa:bb:cc",
+                "sources": [],
+                "notes": []
+            }],
+            "addresses": [],
+            "routes": [],
+            "providers": []
+        });
+        let reason = parse_snapshot_document(invalid).expect_err("empty provenance rejected");
+        let error = IpcError::invalid_request_with_detail(
+            "The supplied snapshot document was rejected at the document boundary.",
+            reason,
+        );
+        assert_eq!(error.code, IpcErrorCode::InvalidRequest);
+        assert!(error
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("$.interfaces[0].sources is empty"));
     }
 }

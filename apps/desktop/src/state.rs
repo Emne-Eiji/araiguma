@@ -15,6 +15,7 @@ use araiguma_engine::Engine;
 use tauri::async_runtime::JoinHandle;
 use tokio::sync::{watch, Mutex};
 
+use crate::ipc_error::IpcError;
 use crate::paths::XdgPaths;
 
 /// The state of the process-wide network change monitor.
@@ -150,41 +151,36 @@ impl AppState {
 
     /// Wait until monitoring is ready to accept a live subscription.
     ///
-    /// A startup failure is returned to the caller instead of being hidden
-    /// behind a successful one-shot snapshot subscription. Shutdown wakes
-    /// this wait immediately so command admission cannot remain stuck on a
-    /// monitor that will never become ready.
-    pub async fn wait_for_monitoring(&self) -> Result<(), String> {
+    /// Only the short `Starting` window is awaited — it always resolves to
+    /// `Running` or `Unavailable` as the driver starts (or fails to start)
+    /// the feed. `Degraded` and `Unavailable` fail fast with a typed error so
+    /// a subscription attempt can never hang behind an unbounded reconnect
+    /// (WO-10 WP6). One-shot observation (`get_snapshot`/`get_topology`) is
+    /// unaffected and remains answerable in every state.
+    pub async fn wait_for_monitoring(&self) -> Result<(), IpcError> {
         let mut monitoring = self.monitoring.subscribe();
         let mut shutdown = self.shutdown_receiver();
         loop {
             if self.shutdown_requested() || *shutdown.borrow_and_update() {
-                return Err(
-                    "shutdownInProgress: the Araiguma desktop session is shutting down".to_string(),
-                );
+                return Err(IpcError::shutdown_in_progress());
             }
 
             let status = monitoring.borrow_and_update().clone();
             match status {
-                MonitoringStatus::Starting | MonitoringStatus::Degraded(_) => {
+                MonitoringStatus::Starting => {
                     tokio::select! {
                         biased;
                         _ = shutdown.changed() => continue,
                         changed = monitoring.changed() => {
                             if changed.is_err() {
-                                return Err(
-                                    "internalError: live monitoring status channel closed".to_string()
-                                );
+                                return Err(IpcError::internal_error());
                             }
                         }
                     }
                 }
                 MonitoringStatus::Running => return Ok(()),
-                MonitoringStatus::Unavailable(reason) => {
-                    return Err(format!(
-                        "internalError: live monitoring unavailable: {reason}"
-                    ));
-                }
+                MonitoringStatus::Degraded(_) => return Err(IpcError::monitoring_degraded()),
+                MonitoringStatus::Unavailable(_) => return Err(IpcError::monitoring_unavailable()),
             }
         }
     }
@@ -229,9 +225,9 @@ impl AppState {
     }
 
     /// Reject commands after shutdown has started (document 04 §9).
-    pub fn ensure_running(&self) -> Result<(), String> {
+    pub fn ensure_running(&self) -> Result<(), IpcError> {
         if self.shutdown_requested() {
-            Err("shutdownInProgress: the Araiguma desktop session is shutting down".to_string())
+            Err(IpcError::shutdown_in_progress())
         } else {
             Ok(())
         }
@@ -241,6 +237,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc_error::IpcErrorCode;
     use crate::paths::XdgPaths;
     use std::path::PathBuf;
 
@@ -261,7 +258,7 @@ mod tests {
         let error = state
             .ensure_running()
             .expect_err("shutdown rejects commands");
-        assert!(error.starts_with("shutdownInProgress:"));
+        assert_eq!(error.code, IpcErrorCode::ShutdownInProgress);
     }
 
     #[tokio::test]
@@ -274,7 +271,13 @@ mod tests {
             .wait_for_monitoring()
             .await
             .expect_err("unavailable monitoring rejects a subscription");
-        assert!(error.starts_with("internalError: live monitoring unavailable:"));
+        assert_eq!(error.code, IpcErrorCode::InternalError);
+        assert!(error.message.contains("unavailable"));
+        assert!(error
+            .message
+            .contains("One-shot snapshot observation remains available"));
+        // The raw monitor reason must not be surfaced to the user.
+        assert!(!error.message.contains("netlink"));
     }
 
     #[tokio::test]
@@ -285,26 +288,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn degraded_monitoring_does_not_admit_a_new_live_subscription() {
+    async fn degraded_monitoring_fails_a_subscription_fast_without_waiting() {
         let state = state();
         state.set_monitoring_status(MonitoringStatus::Degraded(
             "netlink event stream disconnected".to_string(),
         ));
-        let waiting = state.clone();
-        let task = tokio::spawn(async move { waiting.wait_for_monitoring().await });
 
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(
-            !task.is_finished(),
-            "degraded monitoring must not admit a watch"
-        );
-
-        state.set_monitoring_status(MonitoringStatus::Running);
-        tokio::time::timeout(Duration::from_secs(1), task)
+        // WP6: a degraded monitor must reject immediately, not hang behind an
+        // unbounded reconnect. A short timeout proves it does not block.
+        let error = tokio::time::timeout(Duration::from_millis(100), state.wait_for_monitoring())
             .await
-            .expect("monitoring wait stopped")
-            .expect("monitoring wait task completed")
-            .expect("recovered monitoring admits a watch");
+            .expect("a degraded monitor must not block the readiness check")
+            .expect_err("degraded monitoring rejects a watch");
+
+        assert_eq!(error.code, IpcErrorCode::InternalError);
+        assert!(error.message.contains("degraded"));
+        assert!(error
+            .message
+            .contains("One-shot snapshot observation remains available"));
+        // The raw monitor reason is never surfaced to the user.
+        assert!(!error.message.contains("netlink"));
     }
 
     #[tokio::test]
@@ -321,7 +324,7 @@ mod tests {
             .expect("monitoring wait stopped")
             .expect("monitoring wait task completed")
             .expect_err("shutdown rejects the waiting subscription");
-        assert!(error.starts_with("shutdownInProgress:"));
+        assert_eq!(error.code, IpcErrorCode::ShutdownInProgress);
     }
 
     #[test]

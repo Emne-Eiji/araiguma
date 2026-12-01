@@ -11,6 +11,7 @@
 
 mod driver;
 mod ipc;
+mod ipc_error;
 mod paths;
 mod state;
 

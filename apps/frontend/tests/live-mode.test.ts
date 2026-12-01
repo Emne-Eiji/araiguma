@@ -231,6 +231,105 @@ describe('desktop live mode', () => {
     expect(dataSource.liveUnavailable).toMatch(/monitoring unavailable/i);
   });
 
+  it('reports a structured backend error by its safe message', async () => {
+    tauri.invoke.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'get_snapshot':
+          return structuredClone(snapshotResponse);
+        case 'get_topology':
+          return structuredClone(topologyResponse);
+        case 'subscribe_watch':
+          throw {
+            code: 'internalError',
+            message:
+              'Live monitoring is temporarily degraded, so a live subscription cannot start. One-shot snapshot observation remains available.',
+          };
+        case 'unsubscribe_watch':
+          return null;
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    await initLiveMode();
+
+    expect(dataSource.liveWatchState).toBe('failed');
+    expect(dataSource.liveUnavailable).toMatch(
+      /one-shot snapshot observation remains available/i,
+    );
+    expect(dataSource.liveUnavailable).not.toMatch(/\[object Object\]/);
+  });
+
+  it('tolerates a legacy string rejection during the migration', async () => {
+    tauri.invoke.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'get_snapshot':
+          return structuredClone(snapshotResponse);
+        case 'get_topology':
+          return structuredClone(topologyResponse);
+        case 'subscribe_watch':
+          throw 'legacy backend failure';
+        case 'unsubscribe_watch':
+          return null;
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    await initLiveMode();
+
+    expect(dataSource.liveWatchState).toBe('failed');
+    expect(dataSource.liveUnavailable).toMatch(/legacy backend failure/i);
+  });
+
+  it('does not crash on an unknown future error code and still tears down', async () => {
+    tauri.invoke.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'get_snapshot':
+          return structuredClone(snapshotResponse);
+        case 'get_topology':
+          return structuredClone(topologyResponse);
+        case 'subscribe_watch':
+          throw { code: 'futureCode', message: 'A future failure.' };
+        case 'unsubscribe_watch':
+          return null;
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    await initLiveMode();
+
+    expect(dataSource.liveWatchState).toBe('failed');
+    expect(dataSource.liveUnavailable).toMatch(/a future failure/i);
+
+    await teardownLiveMode();
+    expect(tauri.unlisten).toHaveBeenCalled();
+  });
+
+  it('uses a safe fallback when a structured error has no message', async () => {
+    tauri.invoke.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'get_snapshot':
+          return structuredClone(snapshotResponse);
+        case 'get_topology':
+          return structuredClone(topologyResponse);
+        case 'subscribe_watch':
+          throw { code: 'internalError' };
+        case 'unsubscribe_watch':
+          return null;
+        default:
+          throw new Error(`unexpected command: ${command}`);
+      }
+    });
+
+    await initLiveMode();
+
+    expect(dataSource.liveWatchState).toBe('failed');
+    expect(dataSource.liveUnavailable).toMatch(/internalError/);
+    expect(dataSource.liveUnavailable).not.toMatch(/\[object Object\]/);
+  });
+
   it('marks a confirmed pair stale when the event monitor disconnects', async () => {
     await initLiveMode();
     const confirmedTimestamp = dataSource.live?.timestampMs;
