@@ -44,7 +44,7 @@ export type DataMode = 'mock' | 'imported' | 'live';
 export type LiveStatus = 'live' | 'stale' | 'unavailable';
 
 /** State of the backend watch used by the live document store. */
-export type LiveWatchState = 'starting' | 'active' | 'degraded' | 'failed';
+export type LiveWatchState = 'starting' | 'active' | 'degraded' | 'failed' | 'ended';
 
 export interface DataSourceState {
   mode: DataMode;
@@ -141,7 +141,10 @@ export function setLiveDocuments(
   // A failed or still-starting watch has its own reason. A successful
   // document refresh must not erase that reason (and therefore must not
   // make an inactive watch look healthy).
-  if (dataSource.liveWatchState !== 'failed') {
+  if (
+    dataSource.liveWatchState !== 'failed' &&
+    dataSource.liveWatchState !== 'ended'
+  ) {
     dataSource.liveUnavailable = null;
   }
   dataSource.generation += 1;
@@ -153,7 +156,8 @@ export function setLiveWatchActive(): void {
   // subscription becoming active must not erase that newer health fact.
   if (
     dataSource.liveWatchState !== 'degraded' &&
-    dataSource.liveWatchState !== 'failed'
+    dataSource.liveWatchState !== 'failed' &&
+    dataSource.liveWatchState !== 'ended'
   ) {
     dataSource.liveWatchState = 'active';
   }
@@ -163,7 +167,12 @@ export function setLiveWatchActive(): void {
  *  stale; without one, the live state is unavailable. Recovery requires
  *  both a later recovery fact and a fresh authoritative observation. */
 export function setLiveMonitorDegraded(message: string): void {
-  if (dataSource.liveWatchState === 'failed') return;
+  if (
+    dataSource.liveWatchState === 'failed' ||
+    dataSource.liveWatchState === 'ended'
+  ) {
+    return;
+  }
   dataSource.liveWatchState = 'degraded';
   dataSource.liveMonitorReason = message;
   dataSource.liveRecoveryConfirmed = false;
@@ -177,7 +186,12 @@ export function setLiveMonitorDegraded(message: string): void {
  *  an old pair to LIVE: a fresh authoritative observation must have been
  *  rendered since the latest degradation as well. */
 export function setLiveMonitorRecovered(): void {
-  if (dataSource.liveWatchState === 'failed') return;
+  if (
+    dataSource.liveWatchState === 'failed' ||
+    dataSource.liveWatchState === 'ended'
+  ) {
+    return;
+  }
   dataSource.liveRecoveryConfirmed = true;
 
   if (!dataSource.liveFreshObservation) {
@@ -199,7 +213,12 @@ export function setLiveMonitorRecovered(): void {
  *  latest degradation. Recovery remains pending until the matching
  *  `recovered` health fact is also received. */
 export function setLiveMonitorFreshObservation(): void {
-  if (dataSource.liveWatchState === 'failed') return;
+  if (
+    dataSource.liveWatchState === 'failed' ||
+    dataSource.liveWatchState === 'ended'
+  ) {
+    return;
+  }
   dataSource.liveFreshObservation = true;
   if (!dataSource.liveRecoveryConfirmed) return;
 
@@ -214,6 +233,17 @@ export function setLiveMonitorFreshObservation(): void {
  * one, the live state is unavailable. */
 export function setLiveWatchFailed(message: string): void {
   dataSource.liveWatchState = 'failed';
+  dataSource.liveUnavailable = message;
+  dataSource.liveMonitorReason = null;
+  dataSource.liveRecoveryConfirmed = false;
+  dataSource.liveFreshObservation = false;
+  dataSource.liveStale = dataSource.live !== null;
+}
+
+/** Mark the backend watch terminally ended. A confirmed pair remains
+ *  visible but stale; the session never auto-resubscribes. */
+export function setLiveWatchEnded(message: string): void {
+  dataSource.liveWatchState = 'ended';
   dataSource.liveUnavailable = message;
   dataSource.liveMonitorReason = null;
   dataSource.liveRecoveryConfirmed = false;

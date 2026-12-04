@@ -116,27 +116,44 @@ A shared conformance harness any provider implementation must pass
   detail, `shutdownInProgress`), and the complete subscription
   lifecycle (Prompt 03-FC FC-01):
   - subscribe → first envelope is `snapshot`, handle carries a fresh
-    unguessable `subscriptionId`;
-  - unsubscribe (active) → `Cancelled`; exactly one terminal `ended`
-    envelope whose `seq` is the highest delivered document-event seq;
-    no document-event envelope delivered after `ended`;
+    UUID v4 `subscriptionId` (version/variant and session uniqueness
+    asserted); the opening snapshot is one broadcast document event whose
+    per-recipient copies carry their own ids (I-6 Option A);
+  - unsubscribe (active) → `Cancelled { subscriptionId }`; exactly one
+    terminal `ended` envelope whose `seq` is the highest document-event
+    sequence **successfully enqueued** to that subscription's delivery
+    channel (the opening snapshot counts); no subscription-scoped
+    document event is queued after `ended`;
   - repeated unsubscribe (already terminated) → idempotent `Cancelled`,
-    **no** second `ended`;
-  - unsubscribe with an unknown id (well-formed, never issued this
-    session) → `invalidRequest` naming the id;
-  - disconnect cleanup: frontend/window close terminates and releases
-    every subscription server-side — no leaked subscription state,
-    channel, or delivery task survives (asserted with task/spawn
-    instrumentation);
-  - shutdown cleanup: every active subscription receives `ended`; the
-    next command returns `shutdownInProgress`; no orphaned delivery
-    task remains (asserted after engine shutdown);
-  - `ended` consumes no seq: the engine's document-event counter is
-    unchanged by terminations.
-- Envelope contract: seq monotonicity, in-order delivery, envelope
+    **no** second `ended`; a never-issued well-formed id or a malformed
+    id → `invalidRequest`;
+  - per-subscription position: `monitorHealth` may advance the global
+    sequence but never the subscription's document position; a failed
+    enqueue never advances it; `ended` consumes no global sequence;
+  - detectable disconnect: a closed delivery channel or failed transport
+    emission releases the subscription server-side and attempts one
+    best-effort `ended`; no leaked subscription state or delivery task
+    survives. Reload without a detectable delivery failure may leave an
+    orphan until shutdown — an explicit WP4 limitation, not a tested
+    guarantee;
+  - shutdown cleanup: admission closes (`shutdownInProgress` thereafter),
+    every active subscription receives exactly one `ended` while the
+    transport remains available, and every owned delivery pump is joined
+    before shutdown completes (no timeout replaces the drain). The drain
+    test asserts that every pump ran to completion, including after one
+    pump failed.
+- Envelope contract: global seq monotonicity and in-order delivery;
+  session-global `monitorHealth` is unstamped; document-event envelope
   payload equality with CLI `watch` output for the same engine state
-  (the two transports are one contract — OD-03, proven by construction
-  here).
+  (the two transports are one contract — OD-03); the CLI stream carries
+  no `seq`, `subscriptionId`, or `ended`.
+- Frontend event handling (Vitest): events arriving before the
+  `subscribe_watch` response are buffered and then demultiplexed by
+  `subscriptionId`; foreign-subscription document and `ended` events are
+  ignored; a matching `ended` marks the watch ended (last pair stale, no
+  refresh, no resubscribe, no cancellation call); health received before
+  the response is applied without seeding the sequence baseline, while
+  health after the opening event stays ordered behind it.
 - `get_topology` projections: current-document and caller-supplied
   snapshot paths; invalid supplied documents reject at the boundary.
 

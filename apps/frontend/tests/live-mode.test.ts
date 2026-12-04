@@ -69,6 +69,28 @@ function installDefaultMocks(): void {
   });
 }
 
+function installPendingSubscribe(): (id: string) => void {
+  let resolveSubscribe: ((response: { subscriptionId: string }) => void) | undefined;
+  const pendingSubscribe = new Promise<{ subscriptionId: string }>((resolve) => {
+    resolveSubscribe = resolve;
+  });
+  tauri.invoke.mockImplementation(async (command: string) => {
+    switch (command) {
+      case 'get_snapshot':
+        return structuredClone(snapshotResponse);
+      case 'get_topology':
+        return structuredClone(topologyResponse);
+      case 'subscribe_watch':
+        return pendingSubscribe;
+      case 'unsubscribe_watch':
+        return null;
+      default:
+        throw new Error(`unexpected command: ${command}`);
+    }
+  });
+  return (id: string) => resolveSubscribe?.({ subscriptionId: id });
+}
+
 async function emit(payload: unknown): Promise<void> {
   if (!eventHandler) throw new Error('live event listener was not installed');
   eventHandler({ payload });
@@ -527,6 +549,7 @@ describe('desktop live mode', () => {
 
     await emit({
       event: 'resynchronized',
+      subscriptionId: 'subscription-1',
       seq: 2,
       snapshot: freshSnapshot,
       changes: [],
@@ -635,15 +658,15 @@ describe('desktop live mode', () => {
 
   it('ignores duplicate and backward global sequence numbers', async () => {
     await initLiveMode();
-    await emit({ event: 'snapshot', seq: 10, snapshot: workstation });
+    await emit({ event: 'snapshot', subscriptionId: 'subscription-1', seq: 10, snapshot: workstation });
     await vi.waitFor(() => {
       expect(dataSource.live?.timestampMs).toBe(workstation.timestampMs);
     });
 
     const readsBefore = invokeCallCount('get_snapshot');
-    await emit({ event: 'changed', seq: 10, changes: [], notifiedBy: ['newLink'] });
-    await emit({ event: 'changed', seq: 9, changes: [], notifiedBy: ['newRoute'] });
-    await emit({ event: 'changed', seq: 11, changes: [], notifiedBy: ['newAddress'] });
+    await emit({ event: 'changed', subscriptionId: 'subscription-1', seq: 10, changes: [], notifiedBy: ['newLink'] });
+    await emit({ event: 'changed', subscriptionId: 'subscription-1', seq: 9, changes: [], notifiedBy: ['newRoute'] });
+    await emit({ event: 'changed', subscriptionId: 'subscription-1', seq: 11, changes: [], notifiedBy: ['newAddress'] });
 
     await vi.waitFor(() => {
       expect(invokeCallCount('get_snapshot')).toBe(readsBefore + 1);
@@ -653,7 +676,7 @@ describe('desktop live mode', () => {
 
   it('refreshes from a fresh snapshot when a changed envelope arrives', async () => {
     await initLiveMode();
-    await emit({ event: 'snapshot', seq: 1, snapshot: workstation });
+    await emit({ event: 'snapshot', subscriptionId: 'subscription-1', seq: 1, snapshot: workstation });
 
     const freshSnapshot = {
       ...workstation,
@@ -666,7 +689,7 @@ describe('desktop live mode', () => {
     snapshotResponse = freshSnapshot;
     topologyResponse = freshTopology;
 
-    await emit({ event: 'changed', seq: 2, changes: [], notifiedBy: ['newLink'] });
+    await emit({ event: 'changed', subscriptionId: 'subscription-1', seq: 2, changes: [], notifiedBy: ['newLink'] });
 
     await vi.waitFor(() => {
       expect(dataSource.live?.timestampMs).toBe(freshSnapshot.timestampMs);
@@ -681,10 +704,10 @@ describe('desktop live mode', () => {
 
   it('recovers snapshot-first when the event sequence has a gap', async () => {
     await initLiveMode();
-    await emit({ event: 'snapshot', seq: 10, snapshot: workstation });
+    await emit({ event: 'snapshot', subscriptionId: 'subscription-1', seq: 10, snapshot: workstation });
 
     const snapshotsBefore = invokeCallCount('get_snapshot');
-    await emit({ event: 'changed', seq: 12, changes: [], notifiedBy: ['newRoute'] });
+    await emit({ event: 'changed', subscriptionId: 'subscription-1', seq: 12, changes: [], notifiedBy: ['newRoute'] });
 
     await vi.waitFor(() => {
       expect(invokeCallCount('get_snapshot')).toBe(snapshotsBefore + 1);
@@ -728,7 +751,7 @@ describe('desktop live mode', () => {
 
   it('uses a resynchronized envelope snapshot and refreshes its topology', async () => {
     await initLiveMode();
-    await emit({ event: 'snapshot', seq: 1, snapshot: workstation });
+    await emit({ event: 'snapshot', subscriptionId: 'subscription-1', seq: 1, snapshot: workstation });
 
     const resynchronizedSnapshot = {
       ...workstation,
@@ -743,6 +766,7 @@ describe('desktop live mode', () => {
 
     await emit({
       event: 'resynchronized',
+      subscriptionId: 'subscription-1',
       seq: 2,
       snapshot: resynchronizedSnapshot,
       changes: [],
@@ -777,7 +801,7 @@ describe('desktop live mode', () => {
 
   it('keeps the last live pair and records stale when a refresh fails', async () => {
     await initLiveMode();
-    await emit({ event: 'snapshot', seq: 1, snapshot: workstation });
+    await emit({ event: 'snapshot', subscriptionId: 'subscription-1', seq: 1, snapshot: workstation });
 
     tauri.invoke.mockImplementation(async (command: string) => {
       if (command === 'get_snapshot') throw new Error('engine refresh failed');
@@ -787,7 +811,7 @@ describe('desktop live mode', () => {
       throw new Error(`unexpected command: ${command}`);
     });
 
-    await emit({ event: 'changed', seq: 2, changes: [], notifiedBy: ['newLink'] });
+    await emit({ event: 'changed', subscriptionId: 'subscription-1', seq: 2, changes: [], notifiedBy: ['newLink'] });
 
     await vi.waitFor(() => {
       expect(liveStatus()).toBe('stale');
@@ -811,9 +835,317 @@ describe('desktop live mode', () => {
     expect(invokeCallCount('unsubscribe_watch')).toBe(1);
   });
 
+  it('buffers events until the subscribe response and demultiplexes by subscription id', async () => {
+    const resolveSubscribe = installPendingSubscribe();
+    const openingSnapshot = {
+      ...workstation,
+      timestampMs: workstation.timestampMs + 1,
+    };
+    const initialization = initLiveMode();
+    await vi.waitFor(() => {
+      expect(tauri.invoke).toHaveBeenCalledWith('subscribe_watch');
+    });
+
+    // The embedded opening snapshot needs a matching topology.
+    topologyResponse = {
+      ...workstationTopology,
+      sourceTimestampMs: openingSnapshot.timestampMs,
+    };
+    await emit({
+      event: 'snapshot',
+      subscriptionId: 'subscription-1',
+      seq: 5,
+      snapshot: openingSnapshot,
+    });
+    await emit({
+      event: 'snapshot',
+      subscriptionId: 'other-subscription',
+      seq: 5,
+      snapshot: serverTunnel,
+    });
+
+    // The opening snapshot belongs to this subscription but its id is not
+    // known yet: it must stay buffered, not be applied or attributed.
+    expect(dataSource.liveWatchState).toBe('starting');
+    expect(dataSource.live?.timestampMs).toBe(workstation.timestampMs);
+
+    resolveSubscribe?.('subscription-1');
+    await initialization;
+
+    await vi.waitFor(() => {
+      expect(dataSource.live?.timestampMs).toBe(openingSnapshot.timestampMs);
+    });
+    expect(dataSource.liveWatchState).toBe('active');
+    expect(dataSource.live?.timestampMs).not.toBe(serverTunnel.timestampMs);
+  });
+
+  it('ignores another subscription snapshot and terminal event', async () => {
+    await initLiveMode();
+    await emit({
+      event: 'snapshot',
+      subscriptionId: 'subscription-1',
+      seq: 1,
+      snapshot: workstation,
+    });
+
+    const freshSnapshot = {
+      ...workstation,
+      timestampMs: workstation.timestampMs + 1,
+    };
+    snapshotResponse = freshSnapshot;
+    topologyResponse = {
+      ...workstationTopology,
+      sourceTimestampMs: freshSnapshot.timestampMs,
+    };
+    const readsBefore = invokeCallCount('get_snapshot');
+
+    await emit({
+      event: 'snapshot',
+      subscriptionId: 'other-subscription',
+      seq: 2,
+      snapshot: serverTunnel,
+    });
+    await emit({
+      event: 'ended',
+      subscriptionId: 'other-subscription',
+      seq: 2,
+    });
+    // A matching own event after the foreign ones proves the queue kept
+    // this subscription alive and unaffected.
+    await emit({
+      event: 'changed',
+      subscriptionId: 'subscription-1',
+      seq: 2,
+      changes: [],
+      notifiedBy: ['newLink'],
+    });
+
+    await vi.waitFor(() => {
+      expect(dataSource.live?.timestampMs).toBe(freshSnapshot.timestampMs);
+    });
+    expect(invokeCallCount('get_snapshot')).toBe(readsBefore + 1);
+    expect(dataSource.liveWatchState).toBe('active');
+    expect(tauri.unlisten).not.toHaveBeenCalled();
+  });
+
+  it('ends the watch on a matching terminal event without refreshing or resubscribing', async () => {
+    await initLiveMode();
+    await emit({
+      event: 'snapshot',
+      subscriptionId: 'subscription-1',
+      seq: 1,
+      snapshot: workstation,
+    });
+    const readsBefore = invokeCallCount('get_snapshot');
+
+    await emit({
+      event: 'ended',
+      subscriptionId: 'subscription-1',
+      seq: 1,
+    });
+
+    await vi.waitFor(() => {
+      expect(dataSource.liveWatchState).toBe('ended');
+    });
+    expect(liveStatus()).toBe('stale');
+    expect(dataSource.liveUnavailable).toMatch(/^The live watch has ended\.$/);
+    expect(invokeCallCount('get_snapshot')).toBe(readsBefore);
+    expect(invokeCallCount('subscribe_watch')).toBe(1);
+    expect(tauri.unlisten).toHaveBeenCalledOnce();
+  });
+
+  it('applies a terminal event that arrives before the subscribe response', async () => {
+    const resolveSubscribe = installPendingSubscribe();
+    const openingSnapshot = {
+      ...workstation,
+      timestampMs: workstation.timestampMs + 1,
+    };
+    const initialization = initLiveMode();
+    await vi.waitFor(() => {
+      expect(tauri.invoke).toHaveBeenCalledWith('subscribe_watch');
+    });
+
+    topologyResponse = {
+      ...workstationTopology,
+      sourceTimestampMs: openingSnapshot.timestampMs,
+    };
+    await emit({
+      event: 'snapshot',
+      subscriptionId: 'subscription-1',
+      seq: 1,
+      snapshot: openingSnapshot,
+    });
+    await emit({
+      event: 'ended',
+      subscriptionId: 'subscription-1',
+      seq: 1,
+    });
+
+    // Buffered until the id is known; a late response must not reactivate a
+    // terminated subscription.
+    expect(dataSource.live?.timestampMs).toBe(workstation.timestampMs);
+    resolveSubscribe?.('subscription-1');
+    await initialization;
+
+    await vi.waitFor(() => {
+      expect(dataSource.liveWatchState).toBe('ended');
+    });
+    expect(dataSource.live?.timestampMs).toBe(openingSnapshot.timestampMs);
+    expect(tauri.unlisten).toHaveBeenCalledOnce();
+
+    await teardownLiveMode();
+    expect(
+      invokeCallCount('unsubscribe_watch'),
+      'a terminated subscription needs no backend cancellation',
+    ).toBe(0);
+  });
+
+  it('ends truthfully when the terminal position does not match the last document', async () => {
+    await initLiveMode();
+    await emit({
+      event: 'snapshot',
+      subscriptionId: 'subscription-1',
+      seq: 1,
+      snapshot: workstation,
+    });
+
+    await emit({
+      event: 'ended',
+      subscriptionId: 'subscription-1',
+      seq: 9,
+    });
+
+    await vi.waitFor(() => {
+      expect(dataSource.liveWatchState).toBe('ended');
+    });
+    expect(dataSource.liveUnavailable).toMatch(/could not be confirmed/i);
+  });
+
+  it('does not treat health-before-ended as a missing document', async () => {
+    await initLiveMode();
+    await emit({
+      event: 'snapshot',
+      subscriptionId: 'subscription-1',
+      seq: 1,
+      snapshot: workstation,
+    });
+    const readsBefore = invokeCallCount('get_snapshot');
+
+    await emit({
+      event: 'monitorHealth',
+      seq: 2,
+      monitor: { state: 'degraded', reason: 'the event monitor disconnected' },
+    });
+    await emit({
+      event: 'ended',
+      subscriptionId: 'subscription-1',
+      seq: 1,
+    });
+
+    await vi.waitFor(() => {
+      expect(dataSource.liveWatchState).toBe('ended');
+    });
+    expect(invokeCallCount('get_snapshot')).toBe(readsBefore);
+    expect(dataSource.liveUnavailable).toMatch(/^The live watch has ended\.$/);
+  });
+
+  it('does not seed the sequence baseline from health received before the response', async () => {
+    const resolveSubscribe = installPendingSubscribe();
+    const initialization = initLiveMode();
+    await vi.waitFor(() => {
+      expect(tauri.invoke).toHaveBeenCalledWith('subscribe_watch');
+    });
+
+    await emit({
+      event: 'monitorHealth',
+      seq: 100,
+      monitor: { state: 'degraded', reason: 'startup disconnect' },
+    });
+
+    const openingSnapshot = {
+      ...workstation,
+      timestampMs: workstation.timestampMs + 1,
+    };
+    snapshotResponse = openingSnapshot;
+    topologyResponse = {
+      ...workstationTopology,
+      sourceTimestampMs: openingSnapshot.timestampMs,
+    };
+
+    resolveSubscribe?.('subscription-1');
+    await initialization;
+
+    await emit({
+      event: 'snapshot',
+      subscriptionId: 'subscription-1',
+      seq: 3,
+      snapshot: openingSnapshot,
+    });
+    await vi.waitFor(() => {
+      expect(dataSource.live?.timestampMs).toBe(openingSnapshot.timestampMs);
+    });
+
+    const freshSnapshot = {
+      ...workstation,
+      timestampMs: workstation.timestampMs + 2,
+    };
+    snapshotResponse = freshSnapshot;
+    topologyResponse = {
+      ...workstationTopology,
+      sourceTimestampMs: freshSnapshot.timestampMs,
+    };
+    await emit({
+      event: 'changed',
+      subscriptionId: 'subscription-1',
+      seq: 4,
+      changes: [],
+      notifiedBy: ['newLink'],
+    });
+
+    await vi.waitFor(() => {
+      expect(dataSource.live?.timestampMs).toBe(freshSnapshot.timestampMs);
+    });
+    expect(
+      invokeCallCount('get_snapshot'),
+      'the health sequence must not suppress the opening snapshot baseline',
+    ).toBe(2);
+  });
+
+  it('recovers from a fresh snapshot on an unknown subscription event', async () => {
+    await initLiveMode();
+    await emit({
+      event: 'snapshot',
+      subscriptionId: 'subscription-1',
+      seq: 1,
+      snapshot: workstation,
+    });
+
+    const freshSnapshot = {
+      ...workstation,
+      timestampMs: workstation.timestampMs + 1,
+    };
+    snapshotResponse = freshSnapshot;
+    topologyResponse = {
+      ...workstationTopology,
+      sourceTimestampMs: freshSnapshot.timestampMs,
+    };
+    const readsBefore = invokeCallCount('get_snapshot');
+
+    await emit({
+      event: 'futureEvent',
+      subscriptionId: 'subscription-1',
+      seq: 2,
+    });
+
+    await vi.waitFor(() => {
+      expect(dataSource.live?.timestampMs).toBe(freshSnapshot.timestampMs);
+    });
+    expect(invokeCallCount('get_snapshot')).toBe(readsBefore + 1);
+  });
+
   it('keeps explicit import and mock modes active while live events continue', async () => {
     await initLiveMode();
-    await emit({ event: 'snapshot', seq: 1, snapshot: workstation });
+    await emit({ event: 'snapshot', subscriptionId: 'subscription-1', seq: 1, snapshot: workstation });
 
     importFile('server-tunnel.json', JSON.stringify(serverTunnel));
     expect(dataSource.mode).toBe('imported');
@@ -828,7 +1160,7 @@ describe('desktop live mode', () => {
       ...workstationTopology,
       sourceTimestampMs: freshSnapshot.timestampMs,
     };
-    await emit({ event: 'changed', seq: 2, changes: [], notifiedBy: ['newLink'] });
+    await emit({ event: 'changed', subscriptionId: 'subscription-1', seq: 2, changes: [], notifiedBy: ['newLink'] });
 
     await vi.waitFor(() => {
       expect(dataSource.live?.timestampMs).toBe(freshSnapshot.timestampMs);
@@ -838,7 +1170,7 @@ describe('desktop live mode', () => {
 
     returnToMock();
     expect(dataSource.mode).toBe('mock');
-    await emit({ event: 'changed', seq: 3, changes: [], notifiedBy: ['newRoute'] });
+    await emit({ event: 'changed', subscriptionId: 'subscription-1', seq: 3, changes: [], notifiedBy: ['newRoute'] });
     await vi.waitFor(() => {
       expect(invokeCallCount('get_snapshot')).toBeGreaterThan(2);
     });

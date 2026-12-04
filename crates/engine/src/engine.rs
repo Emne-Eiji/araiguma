@@ -13,10 +13,12 @@
 //! for the next network change, so the engine lock is never held across a
 //! blocking wait for a signal.
 
+use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use araiguma_core::provider::{
     DiscoveryProvider, ProviderId, ProviderObservation, SectionKind, SectionResult,
@@ -54,6 +56,7 @@ pub enum EnvelopeKind {
     Changed,
     Resynchronized,
     MonitorHealth,
+    Ended,
 }
 
 impl EnvelopeKind {
@@ -64,7 +67,23 @@ impl EnvelopeKind {
             EnvelopeKind::Changed => "changed",
             EnvelopeKind::Resynchronized => "resynchronized",
             EnvelopeKind::MonitorHealth => "monitorHealth",
+            EnvelopeKind::Ended => "ended",
         }
+    }
+
+    /// A document event advances a subscription's document-event sequence.
+    /// The terminal `ended` and the session-global `monitorHealth` do not.
+    pub fn is_document_event(self) -> bool {
+        matches!(
+            self,
+            EnvelopeKind::Snapshot | EnvelopeKind::Changed | EnvelopeKind::Resynchronized
+        )
+    }
+
+    /// An envelope that belongs to exactly one subscription (document events
+    /// and the terminal event). `monitorHealth` is session-global.
+    pub fn is_subscription_scoped(self) -> bool {
+        self.is_document_event() || self == EnvelopeKind::Ended
     }
 }
 
@@ -99,6 +118,12 @@ pub struct MonitorHealth {
 #[serde(rename_all = "camelCase")]
 pub struct Envelope {
     pub event: EnvelopeKind,
+    /// The one subscription this envelope belongs to. Present on the IPC
+    /// contract for document events and `ended`; `monitorHealth` is
+    /// session-global and never carries it. The CLI contract has no
+    /// subscription identity (see [`Envelope::to_cli_json_string`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
     /// Monotonic per engine session, gap-free, in-order delivery (document
     /// 04 §8). Present on the IPC contract; the CLI NDJSON contract does
     /// not carry it (see [`Envelope::to_cli_json_string`]).
@@ -119,6 +144,7 @@ impl Envelope {
     pub fn snapshot(seq: u64, document: NetworkSnapshot) -> Envelope {
         Envelope {
             event: EnvelopeKind::Snapshot,
+            subscription_id: None,
             seq,
             snapshot: Some(document),
             changes: None,
@@ -130,6 +156,7 @@ impl Envelope {
     pub fn changed(seq: u64, notified_by: Vec<String>, changes: Vec<NetworkEvent>) -> Envelope {
         Envelope {
             event: EnvelopeKind::Changed,
+            subscription_id: None,
             seq,
             snapshot: None,
             changes: Some(changes),
@@ -145,6 +172,7 @@ impl Envelope {
     ) -> Envelope {
         Envelope {
             event: EnvelopeKind::Resynchronized,
+            subscription_id: None,
             seq,
             snapshot: Some(document),
             changes: Some(changes),
@@ -157,11 +185,27 @@ impl Envelope {
     pub fn monitor_health(seq: u64, state: MonitorHealthState, reason: Option<String>) -> Envelope {
         Envelope {
             event: EnvelopeKind::MonitorHealth,
+            subscription_id: None,
             seq,
             snapshot: None,
             changes: None,
             notified_by: None,
             monitor: Some(MonitorHealth { state, reason }),
+        }
+    }
+
+    /// The terminal envelope for one subscription. `seq` is the highest
+    /// document-event sequence successfully enqueued to that subscription;
+    /// the terminal envelope itself consumes no engine sequence.
+    pub fn ended(seq: u64, subscription_id: String) -> Envelope {
+        Envelope {
+            event: EnvelopeKind::Ended,
+            subscription_id: Some(subscription_id),
+            seq,
+            snapshot: None,
+            changes: None,
+            notified_by: None,
+            monitor: None,
         }
     }
 
@@ -197,6 +241,12 @@ impl Envelope {
                 "monitor": self.monitor.clone(),
             })
             .to_string(),
+            // CLI termination is process-level signal handling. The CLI watch
+            // loop never creates a subscription, so it can never observe a
+            // desktop terminal event; routing one here is a programming error.
+            EnvelopeKind::Ended => {
+                unreachable!("the CLI watch contract has no terminal ended event")
+            }
         }
     }
 }
@@ -256,6 +306,15 @@ impl Default for ProviderRegistry {
     }
 }
 
+/// One live subscription. `last_document_seq` is the highest document-event
+/// sequence successfully enqueued to this subscription's channel; it is the
+/// reconciliation position carried by the terminal `ended` envelope.
+struct Subscription {
+    id: String,
+    sender: UnboundedSender<Envelope>,
+    last_document_seq: u64,
+}
+
 /// The shared observation engine.
 pub struct Engine {
     providers: Vec<Box<dyn DiscoveryProvider>>,
@@ -264,8 +323,10 @@ pub struct Engine {
     baseline_observations: Vec<ProviderObservation>,
     document: Option<NetworkSnapshot>,
     seq: u64,
-    subscriptions: Vec<(String, UnboundedSender<Envelope>)>,
-    subscription_counter: u64,
+    subscriptions: Vec<Subscription>,
+    /// Every id this session issued and terminated. Idempotent cancellation
+    /// returns `Cancelled` for these; never-issued ids remain invalid requests.
+    terminated: HashSet<String>,
     stopped: bool,
 }
 
@@ -285,7 +346,7 @@ impl Engine {
             document: None,
             seq: 0,
             subscriptions: Vec::new(),
-            subscription_counter: 0,
+            terminated: HashSet::new(),
             stopped: false,
         }
     }
@@ -494,15 +555,19 @@ impl Engine {
         }
     }
 
-    // -- Subscriptions (document 04 §6 lifecycle) ---------------------------
+    // -- Subscriptions (document 04 §9 lifecycle) ---------------------------
 
-    /// Register a new subscriber. The first envelope a subscriber sees is a
-    /// `snapshot` envelope (see [`Engine::subscribe_and_snapshot`]).
+    /// Register a new subscriber with a fresh session-local UUID v4. The
+    /// first envelope a subscriber sees is a `snapshot` envelope (see
+    /// [`Engine::subscribe_and_snapshot`]).
     pub fn subscribe(&mut self) -> (String, UnboundedReceiver<Envelope>) {
         let (tx, rx) = unbounded();
-        self.subscription_counter += 1;
-        let id = format!("araiguma-sub-{}", self.subscription_counter);
-        self.subscriptions.push((id.clone(), tx));
+        let id = Uuid::new_v4().to_string();
+        self.subscriptions.push(Subscription {
+            id: id.clone(),
+            sender: tx,
+            last_document_seq: 0,
+        });
         (id, rx)
     }
 
@@ -510,10 +575,11 @@ impl Engine {
     /// `snapshot` envelope to the new subscriber's channel (document 04:
     /// "the first delivered event is always a `snapshot` envelope").
     ///
-    /// The opening snapshot is broadcast on the engine session stream, not
-    /// merely sent to the new subscriber. Its sequence number is therefore
-    /// visible to every active subscriber: creating a subscription cannot
-    /// consume a global sequence number that another subscriber misses.
+    /// The opening snapshot is broadcast on the engine session stream and
+    /// consumes one global document-event sequence. Every active subscriber
+    /// receives its own copy stamped with its own `subscriptionId` (I-6
+    /// Option A), so another subscription's creation cannot leave this
+    /// subscriber with a sequence gap.
     pub async fn subscribe_and_snapshot(
         &mut self,
     ) -> Result<(String, UnboundedReceiver<Envelope>), String> {
@@ -530,17 +596,40 @@ impl Engine {
     }
 
     /// Fan an envelope out to all live subscribers; drops closed channels.
-    /// Returns the number of deliveries.
+    /// Document events are stamped with each recipient's id and advance that
+    /// recipient's last-document sequence only after a successful enqueue.
+    /// `monitorHealth` remains session-global and is never stamped.
+    /// Returns the number of successful deliveries.
     pub fn broadcast(&mut self, event: &Envelope) -> usize {
+        let is_document_event = event.event.is_document_event();
+        let is_subscription_scoped = event.event.is_subscription_scoped();
+        let terminated = &mut self.terminated;
         let mut delivered = 0;
-        self.subscriptions
-            .retain(|(_, tx)| match tx.unbounded_send(event.clone()) {
+        self.subscriptions.retain_mut(|subscription| {
+            let mut envelope = event.clone();
+            envelope.subscription_id = if is_subscription_scoped {
+                Some(subscription.id.clone())
+            } else {
+                None
+            };
+            match subscription.sender.unbounded_send(envelope) {
                 Ok(()) => {
+                    if is_document_event {
+                        subscription.last_document_seq = event.seq;
+                    }
                     delivered += 1;
                     true
                 }
-                Err(_) => false,
-            });
+                // The receiver was dropped. Do not retain an undeliverable
+                // subscription; a later `ended` would be lost anyway. The id
+                // is still issued, so record it as terminated: a late repeated
+                // cancellation stays idempotent instead of becoming invalid.
+                Err(_) => {
+                    terminated.insert(subscription.id.clone());
+                    false
+                }
+            }
+        });
         delivered
     }
 
@@ -548,26 +637,66 @@ impl Engine {
         self.subscriptions.len()
     }
 
+    /// Cancel a subscription. The terminal envelope is enqueued before the
+    /// sender is removed, so no document event can follow it. Repeating a
+    /// cancellation for a previously issued id is idempotent; a never-issued
+    /// id remains an invalid request.
     pub fn unsubscribe(&mut self, subscription_id: &str) -> Result<(), String> {
-        let before = self.subscriptions.len();
-        self.subscriptions.retain(|(id, _)| id != subscription_id);
-        if before == self.subscriptions.len() {
-            Err(format!(
-                "invalidRequest: unknown subscription id {subscription_id}"
-            ))
-        } else {
-            Ok(())
+        if let Some(index) = self
+            .subscriptions
+            .iter()
+            .position(|subscription| subscription.id == subscription_id)
+        {
+            let subscription = self.subscriptions.remove(index);
+            let ended = Envelope::ended(subscription.last_document_seq, subscription.id.clone());
+            let _ = subscription.sender.unbounded_send(ended);
+            self.terminated.insert(subscription.id);
+            return Ok(());
         }
+        if self.terminated.contains(subscription_id) {
+            return Ok(());
+        }
+        Err(format!(
+            "invalidRequest: unknown subscription id {subscription_id}"
+        ))
+    }
+
+    /// Remove a just-created registration that failed admission. The id was
+    /// never returned to a client, so it must leave neither a terminal event
+    /// nor a cancellable session tombstone.
+    pub fn abort_subscription(&mut self, subscription_id: &str) {
+        self.subscriptions
+            .retain(|subscription| subscription.id != subscription_id);
+    }
+
+    /// Release a subscription whose transport delivery failed. The returned
+    /// terminal envelope is for a best-effort emission by the transport; the
+    /// resource is released regardless of whether that emission succeeds.
+    /// Returns `None` when the subscription was already terminated.
+    pub fn disconnected(&mut self, subscription_id: &str) -> Option<Envelope> {
+        let index = self
+            .subscriptions
+            .iter()
+            .position(|subscription| subscription.id == subscription_id)?;
+        let subscription = self.subscriptions.remove(index);
+        self.terminated.insert(subscription.id.clone());
+        Some(Envelope::ended(
+            subscription.last_document_seq,
+            subscription.id,
+        ))
     }
 
     // -- Lifecycle ------------------------------------------------------------
 
+    /// Terminate every active subscription with exactly one terminal envelope,
+    /// then release the senders. Calling this more than once is harmless.
     pub fn request_shutdown(&mut self) {
         self.stopped = true;
-        // Closing every sender releases the consumer-side delivery tasks.
-        // Stage 1 has no terminal `ended` control envelope; ending the
-        // channel is the transport-level shutdown signal.
-        self.subscriptions.clear();
+        for subscription in self.subscriptions.drain(..) {
+            let ended = Envelope::ended(subscription.last_document_seq, subscription.id.clone());
+            let _ = subscription.sender.unbounded_send(ended);
+            self.terminated.insert(subscription.id);
+        }
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -861,14 +990,19 @@ mod tests {
     async fn subscribe_and_snapshot_and_lifecycle() {
         let mut engine = fake_engine();
         let (id, mut rx) = engine.subscribe_and_snapshot().await.expect("subscribe");
-        assert!(id.starts_with("araiguma-sub-"));
+        let parsed = Uuid::parse_str(&id).expect("subscription id must be a UUID");
+        assert_eq!(parsed.get_version_num(), 4);
         assert_eq!(engine.subscriber_count(), 1);
         let first = rx.recv().await.expect("first envelope is snapshot");
         assert_eq!(first.event, EnvelopeKind::Snapshot);
+        assert_eq!(first.subscription_id.as_deref(), Some(id.as_str()));
+        assert_eq!(first.seq, 1);
 
-        // Broadcast reaches the live subscriber.
+        // Broadcast reaches the live subscriber with its own identity.
         let env = Envelope::changed(1, vec!["newLink".to_string()], Vec::new());
         assert_eq!(engine.broadcast(&env), 1);
+        let changed = rx.recv().await.expect("changed");
+        assert_eq!(changed.subscription_id.as_deref(), Some(id.as_str()));
 
         // Dropping the receiver disconnects: broadcast drops the dead
         // subscription.
@@ -876,10 +1010,166 @@ mod tests {
         assert_eq!(engine.broadcast(&env), 0);
         assert_eq!(engine.subscriber_count(), 0);
 
-        // Unsubscribe: idempotent for unknown ids.
-        let (id2, _rx2) = engine.subscribe_and_snapshot().await.expect("re-subscribe");
+        // Cancellation is idempotent for a previously issued id; never-issued
+        // and malformed ids remain invalid requests.
+        let (id2, mut rx2) = engine.subscribe_and_snapshot().await.expect("re-subscribe");
+        assert_eq!(
+            rx2.recv().await.expect("opening snapshot").event,
+            EnvelopeKind::Snapshot
+        );
         assert!(engine.unsubscribe(&id2).is_ok());
-        assert!(engine.unsubscribe(&id2).is_err());
+        let ended = rx2.recv().await.expect("terminal event");
+        assert_eq!(ended.event, EnvelopeKind::Ended);
+        assert_eq!(ended.subscription_id.as_deref(), Some(id2.as_str()));
+        assert!(engine.unsubscribe(&id2).is_ok());
+        assert!(engine.unsubscribe(&Uuid::new_v4().to_string()).is_err());
+        assert!(engine.unsubscribe("araiguma-sub-1").is_err());
+    }
+
+    #[tokio::test]
+    async fn subscription_ids_are_uuid_v4_and_session_unique() {
+        let mut engine = fake_engine();
+        let mut ids = HashSet::new();
+        for _ in 0..8 {
+            let (id, rx) = engine.subscribe_and_snapshot().await.expect("subscribe");
+            let parsed = Uuid::parse_str(&id).expect("subscription id must be a UUID");
+            assert_eq!(parsed.get_version_num(), 4);
+            assert!(ids.insert(id.clone()), "duplicate subscription id {id}");
+            // A dropped receiver is reaped by the next broadcast.
+            drop(rx);
+        }
+        let _ = engine.broadcast(&Envelope::changed(0, Vec::new(), Vec::new()));
+        assert_eq!(engine.subscriber_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn aborted_admission_leaves_no_registration_or_tombstone() {
+        let mut engine = fake_engine();
+        let (id, _rx) = engine.subscribe_and_snapshot().await.expect("subscribe");
+        engine.abort_subscription(&id);
+        assert_eq!(engine.subscriber_count(), 0);
+        let error = engine
+            .unsubscribe(&id)
+            .expect_err("an aborted admission was never returned to a client");
+        assert!(error.starts_with("invalidRequest:"));
+    }
+
+    #[tokio::test]
+    async fn dropped_receiver_is_released_and_late_cancel_is_idempotent() {
+        let mut engine = fake_engine();
+        let (id, rx) = engine.subscribe_and_snapshot().await.expect("subscribe");
+        drop(rx);
+        let changed = Envelope::changed(2, Vec::new(), Vec::new());
+        assert_eq!(engine.broadcast(&changed), 0);
+        assert_eq!(engine.subscriber_count(), 0);
+        // The id was issued; its channel is gone. Cancellation releases
+        // nothing and must not invent a second terminal event.
+        assert!(engine.unsubscribe(&id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn disconnected_returns_one_terminal_event_and_releases_resources() {
+        let mut engine = fake_engine();
+        let (id, mut rx) = engine.subscribe_and_snapshot().await.expect("subscribe");
+        while rx.try_recv().is_ok() {}
+        let ended = engine.disconnected(&id).expect("active subscription");
+        assert_eq!(ended.event, EnvelopeKind::Ended);
+        assert_eq!(ended.subscription_id.as_deref(), Some(id.as_str()));
+        assert_eq!(ended.seq, 1);
+        assert!(engine.disconnected(&id).is_none());
+        assert!(engine.unsubscribe(&id).is_ok());
+        assert_eq!(engine.subscriber_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_exactly_once_and_idempotent() {
+        let mut engine = fake_engine();
+        let (id, mut rx) = engine.subscribe_and_snapshot().await.expect("subscribe");
+        while rx.try_recv().is_ok() {}
+
+        assert!(engine.unsubscribe(&id).is_ok());
+        assert!(engine.unsubscribe(&id).is_ok());
+
+        let ended = rx.recv().await.expect("terminal event");
+        assert_eq!(ended.event, EnvelopeKind::Ended);
+        assert!(rx.try_recv().is_err(), "exactly one terminal event");
+        assert!(rx.recv().await.is_err(), "the delivery channel is closed");
+
+        let changed = Envelope::changed(9, Vec::new(), Vec::new());
+        assert_eq!(engine.broadcast(&changed), 0, "nothing after termination");
+        assert_eq!(engine.subscriber_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn ended_seq_tracks_only_successfully_enqueued_document_events() {
+        let mut engine = fake_engine();
+        let (id, mut rx) = engine.subscribe_and_snapshot().await.expect("subscribe");
+        assert_eq!(rx.recv().await.expect("opening snapshot").seq, 1);
+
+        // Health consumes one global sequence but does not move the
+        // subscription's document position.
+        let health = engine.monitor_health(MonitorHealthState::Degraded, None);
+        assert_eq!(health.seq, 2);
+        assert_eq!(engine.broadcast(&health), 1);
+        let received = rx.recv().await.expect("health");
+        assert!(received.subscription_id.is_none());
+        assert_eq!(received.seq, 2);
+
+        let resync = engine.apply_resync().await;
+        assert_eq!(resync.seq, 3);
+        assert_eq!(engine.broadcast(&resync), 1);
+        let received = rx.recv().await.expect("resynchronized");
+        assert_eq!(received.subscription_id.as_deref(), Some(id.as_str()));
+        assert_eq!(received.seq, 3);
+
+        let changed = engine.apply_change(vec!["newLink".to_string()]).await;
+        assert_eq!(changed.seq, 4);
+        assert_eq!(engine.broadcast(&changed), 1);
+        assert_eq!(rx.recv().await.expect("changed").seq, 4);
+
+        // The terminal event reuses the recorded document position and
+        // allocates no global sequence.
+        assert!(engine.unsubscribe(&id).is_ok());
+        let ended = rx.recv().await.expect("terminal event");
+        assert_eq!(ended.event, EnvelopeKind::Ended);
+        assert_eq!(ended.seq, 4);
+        assert_eq!(ended.subscription_id.as_deref(), Some(id.as_str()));
+        assert_eq!(
+            engine
+                .monitor_health(MonitorHealthState::Recovered, None)
+                .seq,
+            5
+        );
+    }
+
+    #[tokio::test]
+    async fn monitor_health_does_not_advance_the_terminal_position() {
+        let mut engine = fake_engine();
+        let (id, mut rx) = engine.subscribe_and_snapshot().await.expect("subscribe");
+        assert_eq!(rx.recv().await.expect("opening snapshot").seq, 1);
+
+        let health = engine.monitor_health(MonitorHealthState::Recovered, None);
+        assert_eq!(engine.broadcast(&health), 1);
+        assert_eq!(rx.recv().await.expect("health").seq, 2);
+
+        assert!(engine.unsubscribe(&id).is_ok());
+        let ended = rx.recv().await.expect("terminal event");
+        assert_eq!(ended.seq, 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_and_malformed_ids_are_invalid_requests() {
+        let mut engine = fake_engine();
+        let never_issued = Uuid::new_v4().to_string();
+        let error = engine
+            .unsubscribe(&never_issued)
+            .expect_err("never-issued id");
+        assert!(error.starts_with("invalidRequest:"));
+        let error = engine
+            .unsubscribe("araiguma-sub-1")
+            .expect_err("malformed id");
+        assert!(error.starts_with("invalidRequest:"));
+        assert_eq!(engine.subscriber_count(), 0);
     }
 
     #[tokio::test]
@@ -907,17 +1197,65 @@ mod tests {
             .subscribe_and_snapshot()
             .await
             .expect("first subscription");
-        assert_eq!(first_rx.recv().await.expect("opening snapshot").seq, 1);
+        let first_opening = first_rx.recv().await.expect("opening snapshot");
+        assert_eq!(first_opening.seq, 1);
+        assert_eq!(
+            first_opening.subscription_id.as_deref(),
+            Some(first_id.as_str())
+        );
 
         let (second_id, mut second_rx) = engine
             .subscribe_and_snapshot()
             .await
             .expect("second subscription");
+        // The opening snapshot is one broadcast document event with one
+        // global sequence and a recipient-specific id for every subscriber.
+        let first_shared = first_rx.recv().await.expect("shared opening snapshot");
+        let second_opening = second_rx.recv().await.expect("opening snapshot");
+        assert_eq!(first_shared.seq, 2);
+        assert_eq!(second_opening.seq, 2);
         assert_eq!(
-            first_rx.recv().await.expect("shared opening snapshot").seq,
-            2
+            first_shared.subscription_id.as_deref(),
+            Some(first_id.as_str())
         );
-        assert_eq!(second_rx.recv().await.expect("opening snapshot").seq, 2);
+        assert_eq!(
+            second_opening.subscription_id.as_deref(),
+            Some(second_id.as_str())
+        );
+        assert_eq!(first_shared.snapshot, second_opening.snapshot);
+
+        let changed = engine.apply_change(vec!["newLink".to_string()]).await;
+        assert_eq!(changed.seq, 3);
+        engine.broadcast(&changed);
+        let first_changed = first_rx.recv().await.expect("first change");
+        let second_changed = second_rx.recv().await.expect("second change");
+        assert_eq!(first_changed.seq, 3);
+        assert_eq!(second_changed.seq, 3);
+        assert_eq!(
+            first_changed.subscription_id.as_deref(),
+            Some(first_id.as_str())
+        );
+        assert_eq!(
+            second_changed.subscription_id.as_deref(),
+            Some(second_id.as_str())
+        );
+
+        assert!(engine.unsubscribe(&first_id).is_ok());
+        assert!(engine.unsubscribe(&second_id).is_ok());
+        let first_ended = first_rx.recv().await.expect("first ended");
+        let second_ended = second_rx.recv().await.expect("second ended");
+        assert_eq!(first_ended.seq, 3);
+        assert_eq!(second_ended.seq, 3);
+    }
+
+    #[tokio::test]
+    async fn shutdown_terminates_each_subscription_exactly_once() {
+        let mut engine = fake_engine();
+        let (first_id, mut first_rx) = engine.subscribe_and_snapshot().await.expect("first");
+        let (second_id, mut second_rx) = engine.subscribe_and_snapshot().await.expect("second");
+        assert_eq!(first_rx.recv().await.expect("first opening").seq, 1);
+        assert_eq!(first_rx.recv().await.expect("shared opening").seq, 2);
+        assert_eq!(second_rx.recv().await.expect("second opening").seq, 2);
 
         let changed = engine.apply_change(vec!["newLink".to_string()]).await;
         assert_eq!(changed.seq, 3);
@@ -925,8 +1263,107 @@ mod tests {
         assert_eq!(first_rx.recv().await.expect("first change").seq, 3);
         assert_eq!(second_rx.recv().await.expect("second change").seq, 3);
 
+        engine.request_shutdown();
+        let first_ended = first_rx.recv().await.expect("first ended");
+        let second_ended = second_rx.recv().await.expect("second ended");
+        assert_eq!(first_ended.event, EnvelopeKind::Ended);
+        assert_eq!(second_ended.event, EnvelopeKind::Ended);
+        assert_eq!(first_ended.seq, 3);
+        assert_eq!(second_ended.seq, 3);
+        assert_eq!(
+            first_ended.subscription_id.as_deref(),
+            Some(first_id.as_str())
+        );
+        assert_eq!(
+            second_ended.subscription_id.as_deref(),
+            Some(second_id.as_str())
+        );
+        assert!(first_rx.recv().await.is_err());
+        assert!(second_rx.recv().await.is_err());
+        assert_eq!(engine.subscriber_count(), 0);
+
+        // Shutdown is idempotent and closes admission; a terminated id stays
+        // cancellable without a second terminal event.
+        engine.request_shutdown();
         assert!(engine.unsubscribe(&first_id).is_ok());
         assert!(engine.unsubscribe(&second_id).is_ok());
+        let error = engine
+            .subscribe_and_snapshot()
+            .await
+            .expect_err("shutdown rejects new subscriptions");
+        assert!(error.starts_with("shutdownInProgress:"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_and_admission_races_never_leak_a_live_subscription() {
+        let engine = Arc::new(tokio::sync::Mutex::new(fake_engine()));
+        let subscribing = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.lock().await.subscribe_and_snapshot().await })
+        };
+
+        let mut guard = engine.lock().await;
+        guard.request_shutdown();
+        drop(guard);
+
+        match subscribing.await.expect("subscription task") {
+            Ok((_id, mut rx)) => {
+                // The subscription won the mutex race and was then
+                // terminated by shutdown; its channel must end.
+                let opening = rx.recv().await.expect("opening snapshot");
+                assert_eq!(opening.event, EnvelopeKind::Snapshot);
+                let terminal = rx.recv().await.expect("terminal event");
+                assert_eq!(terminal.event, EnvelopeKind::Ended);
+                assert!(rx.recv().await.is_err());
+            }
+            Err(error) => assert!(error.starts_with("shutdownInProgress:")),
+        }
+        assert_eq!(engine.lock().await.subscriber_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_broadcast_race_delivers_nothing_after_ended() {
+        let engine = Arc::new(tokio::sync::Mutex::new(fake_engine()));
+        let (id, mut rx) = engine
+            .lock()
+            .await
+            .subscribe_and_snapshot()
+            .await
+            .expect("subscribe");
+        assert_eq!(rx.recv().await.expect("opening snapshot").seq, 1);
+
+        let changed = Envelope::changed(2, Vec::new(), Vec::new());
+        let broadcasting = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.lock().await.broadcast(&changed) })
+        };
+        let cancel_id = id.clone();
+        let cancelling = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.lock().await.unsubscribe(&cancel_id) })
+        };
+        let delivered = broadcasting.await.expect("broadcast task");
+        cancelling
+            .await
+            .expect("cancel task")
+            .expect("idempotent cancellation");
+
+        let mut events = Vec::new();
+        while let Ok(envelope) = rx.recv().await {
+            events.push(envelope);
+        }
+        let terminal = events.pop().expect("terminal event");
+        assert_eq!(terminal.event, EnvelopeKind::Ended);
+        let last_document_seq = events
+            .iter()
+            .rev()
+            .find(|envelope| envelope.event.is_document_event())
+            .map(|envelope| envelope.seq);
+        assert_eq!(Some(terminal.seq), last_document_seq);
+        assert!(delivered <= 1);
+        assert!(events
+            .iter()
+            .all(|envelope| envelope.event != EnvelopeKind::Ended));
     }
 
     #[tokio::test]
@@ -1005,6 +1442,8 @@ mod tests {
             araiguma_core::snapshot::SNAPSHOT_SCHEMA_VERSION
         );
         assert_eq!(value["snapshot"]["timestampMs"], 0);
+        // Stamping is a broadcast concern; the constructor stays unstamped.
+        assert!(value.get("subscriptionId").is_none());
 
         let value = serde_json::to_value(Envelope::changed(
             2,
@@ -1035,6 +1474,20 @@ mod tests {
             "netlink event stream disconnected"
         );
         assert!(value.get("snapshot").is_none());
+        assert!(value.get("subscriptionId").is_none());
+
+        // The terminal envelope is exactly event, subscriptionId and seq:
+        // the per-subscription document position, not a fresh sequence.
+        let id = Uuid::new_v4().to_string();
+        let value = serde_json::to_value(Envelope::ended(41, id.clone())).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "event": "ended",
+                "subscriptionId": id,
+                "seq": 41,
+            })
+        );
     }
 
     /// The CLI contract is unchanged by the IPC extension: the CLI stream
@@ -1050,6 +1503,7 @@ mod tests {
             araiguma_core::snapshot::SNAPSHOT_SCHEMA_VERSION
         );
         assert!(value.get("seq").is_none());
+        assert!(value.get("subscriptionId").is_none());
 
         let value: serde_json::Value = serde_json::from_str(
             &Envelope::changed(
@@ -1064,6 +1518,7 @@ mod tests {
         assert_eq!(value["notifiedBy"][0], "newLink");
         assert_eq!(value["changes"][0], "resynchronized");
         assert!(value.get("seq").is_none());
+        assert!(value.get("subscriptionId").is_none());
 
         let value: serde_json::Value = serde_json::from_str(
             &Envelope::resynchronized(3, Vec::new(), empty_snapshot()).to_cli_json_string(),
@@ -1072,6 +1527,15 @@ mod tests {
         assert_eq!(value["event"], "resynchronized");
         assert!(value["snapshot"]["interfaces"].is_array());
         assert!(value.get("seq").is_none());
+        assert!(value.get("subscriptionId").is_none());
+    }
+
+    /// The CLI watch loop cannot create a subscription, so terminal events
+    /// have no CLI rendering at all.
+    #[test]
+    #[should_panic(expected = "the CLI watch contract has no terminal ended event")]
+    fn the_cli_contract_cannot_render_a_terminal_event() {
+        let _ = Envelope::ended(1, Uuid::new_v4().to_string()).to_cli_json_string();
     }
 
     /// The engine and the consumer compose into the CLI watch loop: a

@@ -521,6 +521,40 @@ A receive-buffer overrun (`ENOBUFS` → `NLMSG_OVERRUN`) reports
 stream never claims to be current. Ordinary bursts are debounced (150 ms)
 and emitted as `changed` envelopes carrying pure snapshot diffs.
 
+## Live subscriptions (Stage A2)
+
+The desktop transport uses one process-wide Tauri channel,
+`araiguma/event`. There is no per-subscription channel: document events
+(`snapshot`, `changed`, `resynchronized`) and the terminal `ended` event
+carry the engine-generated UUID v4 `subscriptionId` of the subscription
+they belong to, and consumers demultiplex by that field. `monitorHealth`
+is session-global, never stamped with a subscription id, and may advance
+the global sequence without advancing any subscription's document
+position.
+
+Creating a subscription broadcasts its opening `snapshot` as one global
+document event; every active subscription receives its own copy stamped
+with its own id (I-6 Option A), so another subscription's creation never
+creates a gap. `ended.seq` is the highest document-event sequence
+successfully enqueued to that subscription's delivery channel, including
+its opening snapshot; `monitorHealth` and failed enqueues never advance
+it, and `ended` consumes no global sequence. This is a backend-enqueue
+fact, not a claim that a disconnected webview physically received the
+event.
+
+Explicit cancellation is idempotent for ids this session issued; a
+never-issued or malformed id is `invalidRequest`. Detectable delivery
+failure releases the subscription and attempts one best-effort terminal
+emission. Shutdown stops admission, terminates every active subscription,
+queues one `ended` per subscription while the transport remains
+available, and joins every owned delivery pump before completing; the
+pump drain has no timeout. Reload detection, heartbeats, leases,
+automatic resubscription, and multi-window ownership remain deferred
+(WP4): a reload that produces no detectable delivery failure may leave an
+orphan subscription until shutdown. Delivery channels are unbounded and
+lossless; boundedness, backpressure, and coalescing are deferred to
+Stage A3/WP5, with a known unbounded-memory risk.
+
 ## Topology projection (crates/core::topology, WO-02)
 
 `build_topology(&NetworkSnapshot) -> TopologyDocument` is a pure,
@@ -602,10 +636,14 @@ mode), and is removed when the view unmounts.
 - NetworkManager (WO-06C) and systemd-resolved (WO-06D) providers are
   implemented, and the engine registry/optional lifecycle (WO-06E) is in
   place. The real Ubuntu 24.04 host checkpoint (WO-06F) remains separate.
-- Typed IPC errors and the full Document-04 subscription lifecycle (UUID v4
-  IDs, idempotent cancellation, `Cancelled`, terminal `ended`, and
-  per-subscription channels) remain deferred. Stage 1 returns plain string
-  errors and a minimal subscription lifecycle.
+- Typed IPC errors (Stage A1) and the Document-04 subscription lifecycle
+  (Stage A2: UUID v4 ids, single global `araiguma/event` channel with
+  envelope-level `subscriptionId` demultiplexing, idempotent cancellation,
+  `Cancelled`, terminal `ended`, detectable delivery-failure cleanup, and
+  guaranteed shutdown drain) are implemented. Reload-orphan detection,
+  heartbeats, leases, and multi-window ownership (WP4) remain deferred, as
+  do bounded delivery channels and backpressure (Stage A3/WP5); delivery
+  channels are currently unbounded and lossless.
 - Tray, notifications, and packaging remain outside WO-05 Stage 1.
 
 ## Design trajectory (Prompt 03 specification)

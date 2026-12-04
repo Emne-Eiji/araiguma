@@ -197,7 +197,7 @@ pub fn pump(
     engine: Arc<Mutex<Engine>>,
     subscription_id: String,
     rx: futures::channel::mpsc::UnboundedReceiver<Envelope>,
-) {
+) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         let mut rx = rx;
         while let Ok(envelope) = rx.recv().await {
@@ -206,12 +206,18 @@ pub fn pump(
             }
         }
 
-        // A disconnected webview must not leave its subscription retained
-        // by the engine. Shutdown may already have removed it; either way,
-        // cleanup is idempotent at this boundary.
-        let mut engine = engine.lock().await;
-        let _ = engine.unsubscribe(&subscription_id);
-    });
+        // Release the subscription regardless of transport state. If it was
+        // still active, the engine returns its terminal envelope for one
+        // best-effort emission; if shutdown already terminated it, there is
+        // nothing left to send or remove.
+        let ended = {
+            let mut engine = engine.lock().await;
+            engine.disconnected(&subscription_id)
+        };
+        if let Some(ended) = ended {
+            let _ = window.emit(EVENT_CHANNEL, &ended);
+        }
+    })
 }
 
 #[cfg(test)]
@@ -289,9 +295,17 @@ mod tests {
 
         let opening = events.recv().await.expect("opening snapshot");
         assert_eq!(opening.event, EnvelopeKind::Snapshot);
+        assert_eq!(
+            opening.subscription_id.as_deref(),
+            Some(subscription_id.as_str())
+        );
 
         let degraded = events.recv().await.expect("disconnect health signal");
         assert_eq!(degraded.event, EnvelopeKind::MonitorHealth);
+        assert!(
+            degraded.subscription_id.is_none(),
+            "monitor health is session-global"
+        );
         assert_eq!(
             degraded.monitor.as_ref().unwrap().state,
             MonitorHealthState::Degraded
@@ -323,6 +337,10 @@ mod tests {
         let resynchronized = events.recv().await.expect("fresh resync snapshot");
         assert_eq!(resynchronized.event, EnvelopeKind::Resynchronized);
         assert!(resynchronized.snapshot.is_some());
+        assert_eq!(
+            resynchronized.subscription_id.as_deref(),
+            Some(subscription_id.as_str())
+        );
 
         let recovered = events.recv().await.expect("recovery health signal");
         assert_eq!(recovered.event, EnvelopeKind::MonitorHealth);
@@ -429,7 +447,7 @@ mod tests {
             },
             engine,
         );
-        let (_id, mut events) = state
+        let (id, mut events) = state
             .engine
             .lock()
             .await
@@ -448,12 +466,14 @@ mod tests {
             .expect("opening envelope");
         assert_eq!(opening.event, EnvelopeKind::Snapshot);
         assert!(opening.snapshot.as_ref().unwrap().dns.is_none());
+        assert_eq!(opening.subscription_id.as_deref(), Some(id.as_str()));
 
         let changed = tokio::time::timeout(Duration::from_secs(1), events.recv())
             .await
             .expect("optional refresh event")
             .expect("changed envelope");
         assert_eq!(changed.event, EnvelopeKind::Changed);
+        assert_eq!(changed.subscription_id.as_deref(), Some(id.as_str()));
         assert_eq!(
             changed.notified_by.as_deref(),
             Some(["optionalRefresh".to_string()].as_slice())

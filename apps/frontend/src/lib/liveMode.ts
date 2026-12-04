@@ -20,6 +20,7 @@ import {
   setLiveMonitorRecovered,
   setLiveUnavailable,
   setLiveWatchActive,
+  setLiveWatchEnded,
   setLiveWatchFailed,
 } from './dataMode.svelte';
 import { parseSnapshot } from './snapshot';
@@ -29,7 +30,12 @@ const LIVE_EVENT_CHANNEL = 'araiguma/event';
 
 /** Engine event envelopes (crates/engine/src/engine.rs, document 04 §7). */
 export interface LiveEnvelope {
-  event: 'snapshot' | 'changed' | 'resynchronized' | 'monitorHealth';
+  event: 'snapshot' | 'changed' | 'resynchronized' | 'monitorHealth' | 'ended';
+  /**
+   * Present on subscription-scoped envelopes (document events and `ended`).
+   * `monitorHealth` is session-global and has no subscription identity.
+   */
+  subscriptionId?: string;
   seq: number;
   snapshot?: NetworkSnapshot;
   changes?: unknown[];
@@ -167,8 +173,23 @@ export async function initLiveMode(): Promise<LiveModeTeardown> {
   let unlisten: UnlistenFn | undefined;
   let subscriptionId: string | undefined;
   let subscriptionSettled: Promise<void> | null = null;
-  let lastSeq: number | null = null;
+  let subscriptionEnded = false;
+  let subscriptionScopedArrived = false;
+  let lastGlobalSeq: number | null = null;
+  let lastDocumentSeq: number | null = null;
   let eventQueue: Promise<void> = Promise.resolve();
+  let settleSubscriptionReady: (() => void) | undefined;
+  let subscriptionReadySettled = false;
+  const subscriptionReady = new Promise<void>((resolve) => {
+    settleSubscriptionReady = resolve;
+  });
+
+  function markSubscriptionReady(): void {
+    if (subscriptionReadySettled) return;
+    subscriptionReadySettled = true;
+    settleSubscriptionReady?.();
+    settleSubscriptionReady = undefined;
+  }
 
   const teardown: LiveModeTeardown = async () => {
     if (teardownPromise) {
@@ -178,8 +199,13 @@ export async function initLiveMode(): Promise<LiveModeTeardown> {
 
     subscriptionCleanupFailed = false;
     disposed = true;
+    // Release any event task waiting for a subscription id that will never
+    // arrive (teardown raced the subscribe command).
+    markSubscriptionReady();
     const cleanup = (async () => {
-      setLiveWatchFailed('The live watch was stopped.');
+      if (!subscriptionEnded) {
+        setLiveWatchFailed('The live watch was stopped.');
+      }
 
       const removeListener = unlisten;
       unlisten = undefined;
@@ -238,7 +264,7 @@ export async function initLiveMode(): Promise<LiveModeTeardown> {
 
   /** Refresh atomically; a failed refresh keeps the previous live pair. */
   async function refreshLivePair(reason: string): Promise<boolean> {
-    if (disposed) return false;
+    if (disposed || subscriptionEnded) return false;
     setLiveUnavailable(reason);
 
     try {
@@ -317,8 +343,24 @@ export async function initLiveMode(): Promise<LiveModeTeardown> {
     }
   }
 
+  async function processEnded(message: string): Promise<void> {
+    subscriptionEnded = true;
+    subscriptionId = undefined;
+    // The terminal event is the subscription's last event: remove the
+    // listener and keep the last confirmed pair visible but stale. There is
+    // no automatic resubscription.
+    const removeListener = unlisten;
+    unlisten = undefined;
+    try {
+      removeListener?.();
+    } catch (error) {
+      setLiveUnavailable(`Live event listener cleanup failed: ${errorMessage(error)}`);
+    }
+    setLiveWatchEnded(message);
+  }
+
   async function processEnvelope(envelope: LiveEnvelope | undefined): Promise<void> {
-    if (disposed) return;
+    if (disposed || subscriptionEnded) return;
 
     if (
       !envelope ||
@@ -331,42 +373,76 @@ export async function initLiveMode(): Promise<LiveModeTeardown> {
       return;
     }
 
+    if (envelope.event === 'monitorHealth') {
+      const seq = envelope.seq;
+      // Health is session-global. Before the subscription baseline exists it
+      // is still a real state fact, but it must not seed the per-subscription
+      // sequence: the opening snapshot establishes that baseline.
+      if (subscriptionId !== undefined) {
+        if (lastGlobalSeq !== null) {
+          if (seq <= lastGlobalSeq) return;
+          if (seq !== lastGlobalSeq + 1) {
+            const expected = lastGlobalSeq + 1;
+            lastGlobalSeq = seq;
+            const refreshed = await refreshLivePair(
+              `Live event sequence gap (expected ${expected}, received ${seq}); recovering from a fresh snapshot.`,
+            );
+            if (refreshed && envelope.monitor?.state === 'recovered') {
+              setLiveMonitorFreshObservation();
+            }
+            await processMonitorHealth(envelope);
+            return;
+          }
+        }
+        lastGlobalSeq = seq;
+      }
+      await processMonitorHealth(envelope);
+      return;
+    }
+
+    // Subscription-scoped envelopes are routed strictly by id. An event for
+    // another subscription (or one that arrives without an id) cannot mutate
+    // this subscription's documents or sequence state.
+    if (!subscriptionId || envelope.subscriptionId !== subscriptionId) return;
+
+    if (envelope.event === 'ended') {
+      // `ended.seq` is this subscription's last document-event position, not
+      // the global seq (a later health event may be higher). No event after
+      // the terminal one can repair a mismatch, so end truthfully either way.
+      // A subscription always has an opening snapshot, so a missing local
+      // document position is itself an unconfirmed position.
+      const positionMatches =
+        lastDocumentSeq !== null && envelope.seq === lastDocumentSeq;
+      await processEnded(
+        positionMatches
+          ? 'The live watch has ended.'
+          : 'The live watch has ended; the last document position could not be confirmed.',
+      );
+      return;
+    }
+
     const seq = envelope.seq;
-    if (lastSeq !== null) {
-      // The desktop currently has one global event stream but one delivery
-      // pump per subscription. A second subscription can therefore deliver
-      // the same global sequence again (or interleave an older envelope).
-      // Neither case is a forward gap: it must not trigger a false refresh.
-      if (seq <= lastSeq) return;
-      if (seq !== lastSeq + 1) {
-        const expected = lastSeq + 1;
-        lastSeq = seq;
+    if (lastGlobalSeq !== null) {
+      // Seq is the global session stream. This subscription receives every
+      // envelope after its opening snapshot, including global health events,
+      // so its stream stays contiguous while its *document* position may be
+      // lower than a health event's seq.
+      if (seq <= lastGlobalSeq) return;
+      if (seq !== lastGlobalSeq + 1) {
+        const expected = lastGlobalSeq + 1;
+        lastGlobalSeq = seq;
+        lastDocumentSeq = seq;
         const refreshed = await refreshLivePair(
           `Live event sequence gap (expected ${expected}, received ${seq}); recovering from a fresh snapshot.`,
         );
-
-        // A gap must not discard a health fact. In particular, a recovery
-        // envelope may be the first fact observed after a missed
-        // resynchronization. The fresh pair above is post-recovery when
-        // the gap-triggering envelope says `recovered`; record it before
-        // applying that fact so LIVE is restored only with both conditions.
-        if (envelope.event === 'monitorHealth') {
-          if (refreshed && envelope.monitor?.state === 'recovered') {
-            setLiveMonitorFreshObservation();
-          }
-          await processMonitorHealth(envelope);
-        } else if (envelope.event === 'resynchronized' && refreshed) {
+        if (envelope.event === 'resynchronized' && refreshed) {
           setLiveMonitorFreshObservation();
         }
         return;
       }
     }
-    lastSeq = seq;
-
-    if (envelope.event === 'monitorHealth') {
-      await processMonitorHealth(envelope);
-      return;
-    }
+    lastGlobalSeq = seq;
+    lastDocumentSeq = seq;
 
     if (envelope.event === 'snapshot') {
       await applyEmbeddedSnapshot(envelope.snapshot, false);
@@ -394,8 +470,23 @@ export async function initLiveMode(): Promise<LiveModeTeardown> {
   }
 
   const onEvent = (event: Event<LiveEnvelope>): void => {
+    const envelope = event.payload;
+    const isHealth = envelope?.event === 'monitorHealth';
+    if (!isHealth) subscriptionScopedArrived = true;
+    // A subscription-scoped event that arrives before `subscribe_watch`
+    // resolves is queued in arrival order until the response supplies the
+    // id. Session-global health is processed immediately when it precedes
+    // the opening event (it must stay visible during startup), but is
+    // ordered behind an opening event that already arrived: applying health
+    // first would make the next document sequence look like a gap.
+    const waitsForSubscription =
+      subscriptionId === undefined &&
+      (!isHealth || subscriptionScopedArrived);
     eventQueue = eventQueue
-      .then(() => processEnvelope(event.payload))
+      .then(async () => {
+        if (waitsForSubscription) await subscriptionReady;
+        await processEnvelope(envelope);
+      })
       .catch(async (error: unknown) => {
         await refreshLivePair(
           `Live event processing failed; recovering from a fresh snapshot: ${errorMessage(error)}`,
@@ -446,17 +537,24 @@ export async function initLiveMode(): Promise<LiveModeTeardown> {
     // Store the id even when teardown raced the command. The teardown path
     // waits for this promise and then cancels the late subscription.
     subscriptionId = id;
-    if (!disposed) {
+    if (!disposed && !subscriptionEnded) {
       setLiveWatchActive();
     }
+    // Release queued subscription-scoped events. They are processed in
+    // arrival order, so a terminal event that arrived before this response
+    // is applied after the subscription is known and can never be bypassed
+    // by a later reactivation race.
+    markSubscriptionReady();
   } catch (error) {
     if (!disposed) {
       setLiveWatchFailed(`Live watch subscription failed: ${errorMessage(error)}`);
     }
+    markSubscriptionReady();
   } finally {
     settleSubscription?.();
     settleSubscription = undefined;
     subscriptionSettled = null;
+    markSubscriptionReady();
   }
 
   return teardown;

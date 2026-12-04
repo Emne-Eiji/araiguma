@@ -18,6 +18,9 @@ use tokio::sync::{watch, Mutex};
 use crate::ipc_error::IpcError;
 use crate::paths::XdgPaths;
 
+/// A named delivery-pump owner: the subscription it serves and its task.
+type SubscriptionTask = (String, JoinHandle<()>);
+
 /// The state of the process-wide network change monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitoringStatus {
@@ -56,6 +59,13 @@ pub struct AppState {
     /// The named owner of the live-driver task. Keeping the handle makes
     /// shutdown completion observable and prevents an orphaned driver.
     driver_task: Arc<StdMutex<Option<JoinHandle<()>>>>,
+    /// Serializes subscription admission with shutdown termination. A pump
+    /// is registered before this gate is released, so shutdown cannot drain
+    /// before an in-flight subscription's delivery task is owned.
+    admission: Arc<Mutex<()>>,
+    /// Named owners of the per-subscription delivery pumps. Shutdown drains
+    /// and joins them after the engine has queued each terminal event.
+    subscription_tasks: Arc<StdMutex<Vec<SubscriptionTask>>>,
 }
 
 impl AppState {
@@ -76,6 +86,8 @@ impl AppState {
             monitoring,
             lifecycle_guard: Arc::new(StdMutex::new(())),
             driver_task: Arc::new(StdMutex::new(None)),
+            admission: Arc::new(Mutex::new(())),
+            subscription_tasks: Arc::new(StdMutex::new(Vec::new())),
         }
     }
 
@@ -198,9 +210,77 @@ impl AppState {
         }
     }
 
-    /// Signal the driver, then join it within a bounded timeout.
+    /// Wait for an in-flight subscription admission to finish registering its
+    /// pump. Shutdown takes this gate before terminating the engine, so no
+    /// delivery task can be created after the drain snapshot.
+    pub async fn admission_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.admission.lock().await
+    }
+
+    /// Give a per-subscription delivery pump a named owner.
+    pub fn set_subscription_task(&self, subscription_id: String, task: JoinHandle<()>) {
+        self.subscription_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((subscription_id, task));
+    }
+
+    /// Number of delivery tasks currently owned for shutdown. Test-only: the
+    /// production shutdown path takes and joins the whole registry instead.
+    #[cfg(test)]
+    pub(crate) fn subscription_task_count(&self) -> usize {
+        self.subscription_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// Drain and join every subscription delivery pump. The engine has
+    /// already queued one terminal envelope per active subscription; pumps
+    /// emit it while the transport is still available and then exit when the
+    /// channel closes. No timeout or forced abort is used here.
+    pub async fn drain_subscription_tasks(&self) -> Result<(), String> {
+        let tasks = {
+            let mut slot = self
+                .subscription_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *slot)
+        };
+
+        let mut failure = None;
+        for (subscription_id, task) in tasks {
+            if let Err(error) = task.await {
+                let message = format!(
+                    "subscription delivery task {subscription_id} failed during shutdown: {error}"
+                );
+                eprintln!("araiguma: {message}");
+                if failure.is_none() {
+                    failure = Some(message);
+                }
+            }
+        }
+        match failure {
+            Some(message) => Err(message),
+            None => Ok(()),
+        }
+    }
+
+    /// Signal the driver, terminate subscriptions while the transport is
+    /// available, then join the driver and every delivery pump.
     pub async fn shutdown_driver(&self, timeout: Duration) -> Result<(), String> {
         self.request_shutdown();
+
+        // Serialize with admission: every subscription created before this
+        // gate is released has its pump registered and owned. New admission
+        // is already rejected by `ensure_running`.
+        let admission = self.admission.lock().await;
+        {
+            let mut engine = self.engine.lock().await;
+            engine.request_shutdown();
+        }
+        drop(admission);
+
         let task = {
             let mut slot = self
                 .driver_task
@@ -208,20 +288,23 @@ impl AppState {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             slot.take()
         };
-        let Some(mut task) = task else {
-            return Ok(());
+
+        let driver_result = match task {
+            None => Ok(()),
+            Some(mut task) => match tokio::time::timeout(timeout, &mut task).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(format!("live driver failed during shutdown: {error}")),
+                Err(_) => {
+                    task.abort();
+                    Err(format!(
+                        "live driver did not stop within the {timeout:?} shutdown timeout"
+                    ))
+                }
+            },
         };
 
-        match tokio::time::timeout(timeout, &mut task).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(format!("live driver failed during shutdown: {error}")),
-            Err(_) => {
-                task.abort();
-                Err(format!(
-                    "live driver did not stop within the {timeout:?} shutdown timeout"
-                ))
-            }
-        }
+        let subscriptions_result = self.drain_subscription_tasks().await;
+        driver_result.and(subscriptions_result)
     }
 
     /// Reject commands after shutdown has started (document 04 §9).
@@ -239,13 +322,25 @@ mod tests {
     use super::*;
     use crate::ipc_error::IpcErrorCode;
     use crate::paths::XdgPaths;
+    use araiguma_engine::EnvelopeKind;
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
 
     fn state() -> AppState {
         AppState::new(XdgPaths {
             config_dir: PathBuf::from("/tmp/config/araiguma"),
             state_dir: PathBuf::from("/tmp/state/araiguma"),
         })
+    }
+
+    fn state_with_empty_engine() -> AppState {
+        AppState::with_engine(
+            XdgPaths {
+                config_dir: PathBuf::from("/tmp/config/araiguma"),
+                state_dir: PathBuf::from("/tmp/state/araiguma"),
+            },
+            Engine::new(Vec::new()),
+        )
     }
 
     #[test]
@@ -338,5 +433,98 @@ mod tests {
             state.monitoring.borrow().clone(),
             MonitoringStatus::Unavailable(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_every_delivery_task() {
+        let state = state_with_empty_engine();
+        let completed = Arc::new(AtomicUsize::new(0));
+        for index in 0u64..3 {
+            let observed = Arc::clone(&completed);
+            let task = tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(10 * (index + 1))).await;
+                observed.fetch_add(1, Ordering::SeqCst);
+            });
+            state.set_subscription_task(format!("task-{index}"), task);
+        }
+        assert_eq!(state.subscription_task_count(), 3);
+
+        state
+            .drain_subscription_tasks()
+            .await
+            .expect("all delivery tasks joined");
+        assert_eq!(completed.load(Ordering::SeqCst), 3);
+        assert_eq!(state.subscription_task_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_delivery_task_is_reported_after_every_task_is_joined() {
+        let state = state_with_empty_engine();
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let failing = tauri::async_runtime::spawn(async move {
+            panic!("synthetic delivery pump failure");
+        });
+        state.set_subscription_task("failing-pump".to_string(), failing);
+
+        let observed = Arc::clone(&completed);
+        let healthy = tauri::async_runtime::spawn(async move {
+            observed.fetch_add(1, Ordering::SeqCst);
+        });
+        state.set_subscription_task("healthy-pump".to_string(), healthy);
+
+        let error = state
+            .drain_subscription_tasks()
+            .await
+            .expect_err("the failed pump is reported");
+        assert!(error.contains("failing-pump"));
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            1,
+            "a failure must not skip the remaining joins"
+        );
+        assert_eq!(state.subscription_task_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_queues_terminal_events_before_draining_delivery() {
+        let state = state_with_empty_engine();
+        let (id, mut rx) = state
+            .engine
+            .lock()
+            .await
+            .subscribe_and_snapshot()
+            .await
+            .expect("subscribe");
+        let opening = rx.recv().await.expect("opening snapshot");
+        assert_eq!(
+            opening.subscription_id.as_deref(),
+            Some(id.as_str()),
+            "the delivery is stamped with this subscription's id"
+        );
+
+        let pumped = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&pumped);
+        let task = tauri::async_runtime::spawn(async move {
+            // Stand-in for the delivery pump: the engine has already queued
+            // the terminal before this task is awaited.
+            observed.fetch_add(1, Ordering::SeqCst);
+        });
+        state.set_subscription_task(id.clone(), task);
+
+        state
+            .shutdown_driver(Duration::from_secs(1))
+            .await
+            .expect("shutdown drains delivery");
+
+        assert_eq!(pumped.load(Ordering::SeqCst), 1);
+        assert_eq!(state.subscription_task_count(), 0);
+        assert!(state.shutdown_requested());
+        assert!(state.engine.lock().await.is_shutdown());
+        assert_eq!(state.engine.lock().await.subscriber_count(), 0);
+        let terminal = rx.recv().await.expect("queued terminal event");
+        assert_eq!(terminal.event, EnvelopeKind::Ended);
+        assert_eq!(terminal.subscription_id.as_deref(), Some(id.as_str()));
+        assert!(rx.recv().await.is_err());
     }
 }

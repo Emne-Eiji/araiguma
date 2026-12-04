@@ -182,36 +182,59 @@ The existing policy, extended [REPO — `docs/development.md`]:
 ## 7. Watch / IPC event contract
 
 The event envelopes extend the existing CLI watch contract [REPO] with a
-sequence number (continuity, §8):
+sequence number (continuity, §8). Document events and the terminal `ended`
+event are subscription-scoped and carry `subscriptionId`; `monitorHealth`
+is session-global and never carries it:
 
 ```json
-{"event":"snapshot",      "seq":41, "snapshot":{…document…}}
-{"event":"changed",       "seq":42, "notifiedBy":["newLink","newRoute"], "changes":[…diff events…]}
-{"event":"resynchronized","seq":43, "changes":[…], "snapshot":{…full fresh document…}}
+{"event":"snapshot",      "subscriptionId":"…", "seq":41, "snapshot":{…document…}}
+{"event":"changed",       "subscriptionId":"…", "seq":42, "notifiedBy":["newLink","newRoute"], "changes":[…diff events…]}
+{"event":"resynchronized","subscriptionId":"…", "seq":43, "changes":[…], "snapshot":{…full fresh document…}}
 {"event":"monitorHealth", "seq":44, "monitor":{"state":"degraded","reason":"…"}}
 {"event":"monitorHealth", "seq":45, "monitor":{"state":"recovered"}}
+{"event":"ended",         "subscriptionId":"…", "seq":43}
 ```
 
 - Semantics are unchanged from the CLI contract [REPO]: `snapshot` is
   the initial state; `changed` is a debounced pure diff; `resynchronized`
   means a monitoring gap occurred — changes during the gap were **not
   observed** and the fresh snapshot is authoritative again.
+- **One global channel, envelope demultiplexing.** The desktop transport
+  emits every envelope on the single process-wide channel
+  `araiguma/event`. There is no per-subscription channel. A consumer
+  demultiplexes subscription-scoped envelopes by `subscriptionId` and
+  ignores events belonging to other subscriptions.
+- **Opening snapshot broadcast (I-6 Option A).** Creating a subscription
+  consumes one global document-event sequence for its opening `snapshot`
+  and broadcasts it to every active subscription. Each recipient receives
+  its own copy stamped with its own `subscriptionId`; another
+  subscription's creation therefore cannot leave an existing subscriber
+  with a sequence gap.
 - `monitorHealth` is the narrowly scoped desktop IPC control signal for
   event-monitor reliability. `degraded` means the event stream is no
   longer reliable (a disconnect or failed reconnect attempt); `recovered`
   means the subscription was re-established **and** a fresh observation
   was constructed. It is not a general provider-health subsystem and it
-  carries no network facts.
+  carries no network facts. It is session-global: it is never stamped
+  with a `subscriptionId`.
 - `monitorHealth` is not a CLI watch event. The CLI continues to expose
   exactly `snapshot`, `changed`, and `resynchronized`; it waits through a
   disconnect/reconnect and emits the same `resynchronized` document event
-  as before.
+  as before. The CLI has no `ended` event: CLI termination is
+  process-level signal handling.
 - `seq` is a u64, monotonic per engine session, gap-free in-order
   delivery within a session (envelopes are delivered in seq order). The
   health signal consumes a sequence number on that same global stream.
+  The per-subscription document position used by `ended` is defined in
+  §8 and §9; it is not the global sequence.
 - `changes` items are the existing typed diff events [REPO —
   `NetworkEvent`], extended additively for v4 entities (rules, DNS)
   under the same identity discipline.
+- Delivery channels are **unbounded and lossless**: the engine enqueues
+  every event to every active subscription with no drop, coalescing,
+  backpressure, rate limit, or event timeout. The resulting unbounded
+  memory risk is a known Stage A3/WP5 concern and is deliberately not
+  addressed by Stage A2.
 
 ## 8. Event continuity and resynchronization (binding rules)
 
@@ -242,6 +265,23 @@ sequence number (continuity, §8):
    publishes the `resynchronized` document event, and only then publishes
    `monitorHealth` with state `recovered`. LIVE may be restored only after
    that recovered signal and a coherent rendered document pair.
+8. **Per-subscription document position**: the document-event sequence a
+   subscription has actually reached is the highest sequence the backend
+   **successfully enqueued** to that subscription's delivery channel for a
+   `snapshot`, `changed`, or `resynchronized` envelope, including its
+   opening snapshot. It advances only after a successful enqueue. A
+   `monitorHealth` envelope may consume a global sequence but never
+   advances it; a failed enqueue never advances it; `ended` consumes no
+   new global sequence. A consumer compares the `ended.seq` it receives
+   against its own last received document-event sequence for that
+   subscription, never against a global sequence that health may have
+   advanced. Backend enqueue is an orderly-drain fact, not proof that a
+   disconnected or destroyed webview physically received or processed an
+   event.
+9. **Terminal events are not document refills**: a consumer must
+   recognize `ended`, keep the last confirmed pair (if any) as stale, and
+   must not trigger an ordinary snapshot refresh for it. Unknown future
+   event kinds may retain the existing safe refresh behavior.
 
 ## 9. IPC surface (OD-03; candidate names from WO-02 §2.3, refined)
 
@@ -266,15 +306,19 @@ valid across process restarts.
 
 **Creation.** `subscribe_watch` → the engine registers the subscription,
 returns `WatchHandle { subscriptionId }`, and delivers the initial
-`snapshot` envelope as that subscription's first event. Multiple
-subscriptions per frontend are permitted and independent.
+`snapshot` envelope as that subscription's first event. The opening
+snapshot is one broadcast document event: it consumes one global sequence
+and every active subscription receives its own copy stamped with its own
+`subscriptionId` (I-6 Option A). Multiple subscriptions per frontend are
+permitted and independent.
 
-**Active delivery.** Document-event envelopes (§7) flow to the
-subscription as IPC events (channel `araiguma://watch`, named by
-subscriptionId), in seq order until termination. The WO-05 Stage 1 desktop
-transport uses the single process-wide channel `araiguma/event` for both
-document events and the narrowly scoped `monitorHealth` control signal;
-the health signal uses the same global `seq` stream.
+**Active delivery.** Document-event envelopes (§7) flow on the single
+process-wide Tauri channel `araiguma/event`, in global `seq` order until
+termination. Each subscription-scoped envelope carries the
+`subscriptionId` of the subscription it belongs to; consumers demultiplex
+by that id and ignore envelopes for other subscriptions. `monitorHealth`
+is session-global, is not filtered by subscription id, and carries no
+`subscriptionId`. There is no per-subscription channel.
 
 **Cancellation.** `unsubscribe_watch { subscriptionId }`:
 
@@ -282,13 +326,14 @@ the health signal uses the same global `seq` stream.
   subscription, or for one **already terminated within this session**
   (idempotent: repeated cancellation succeeds without error and never
   emits a second `ended` envelope).
+- For an active subscription, cancellation removes it from the broadcast
+  set and enqueues exactly one terminal `ended` envelope before the
+  delivery sender is released. No subscription-scoped document event is
+  queued after that point.
 - A syntactically well-formed `subscriptionId` this session never issued
   is an error: `invalidRequest` with the reason naming the unknown id
   (a wrong id is a client defect or a stale id from a previous process —
-  surfaced, not masked).
-- Termination takes effect at the next envelope boundary: the terminal
-  `ended` envelope is delivered, and no document-event envelope generated
-  afterwards is delivered to that subscription.
+  surfaced, not masked). A malformed id is likewise `invalidRequest`.
 
 **`ended` envelope (terminal, exactly once per subscription):**
 
@@ -297,30 +342,50 @@ the health signal uses the same global `seq` stream.
 ```
 
 A control envelope, not a document event: `seq` is the **highest
-document-event seq delivered on that subscription** (its reconciliation
-position; the initial `snapshot` envelope counts), the envelope itself
-consumes no seq from the engine counter, and nothing is delivered after
-it. The CLI watch contract has no `ended` envelope (CLI termination is
-process-level signal handling), so the CLI/IPC envelope-equality tests
-(RD-30) compare document-event envelopes only.
+document-event sequence successfully enqueued to that subscription's
+delivery channel** (its reconciliation position; the opening `snapshot`
+counts). Only `snapshot`, `changed`, and `resynchronized` advance that
+position, and only after a successful enqueue. `monitorHealth` never
+advances it; a failed enqueue never advances it. The `ended` envelope
+itself consumes no seq from the engine counter, and no subscription-scoped
+event is queued after it. The value is an orderly backend-enqueue fact: it
+does not claim that a disconnected or destroyed webview physically
+received or processed the event. The CLI watch contract has no `ended`
+envelope (CLI termination is process-level signal handling), so the
+CLI/IPC envelope-equality tests (RD-30) compare document-event envelopes
+only.
 
-**Disconnect cleanup.** App/window close cancels that frontend's
-subscriptions implicitly: the transport-level disconnect is detected,
-each subscription is terminated server-side, and the subscription state,
-delivery task, and channel resources are released (a best-effort `ended`
-delivery is attempted; release does not depend on its success). No
-subscription and no delivery task survives its frontend — asserted by
-tests (document 07 §6).
+**Detectable disconnect cleanup.** When the desktop delivery pump detects
+a transport failure (`emit` failure or a closed delivery channel), it
+releases the subscription server-side and attempts one best-effort
+`ended` emission; resource release does not depend on that emission
+succeeding. Application/window close takes the shutdown path below and
+terminates every active subscription. Reload detection, heartbeats,
+subscription leases, automatic resubscription, and multi-window ownership
+redesign are deferred (WP4): a webview reload that produces no detectable
+delivery failure may leave an orphan subscription until shutdown. That
+limitation is explicit; no guarantee is made that every frontend
+disappearance is detected.
 
-**Shutdown cleanup.** Engine shutdown terminates every active
-subscription (each receives `ended`), then the next command returns
-`shutdownInProgress` (document 01 §6.3).
+**Shutdown cleanup (guaranteed drain).** Shutdown first stops admission,
+so no new subscription can be created (a later command returns
+`shutdownInProgress`). It then serializes with in-flight admission,
+terminates every active subscription while the transport remains
+available, and queues exactly one `ended` envelope per subscription. The
+desktop joins the live driver and every owned per-subscription delivery
+pump; shutdown completes only after those delivery tasks finish. No
+timeout, silent dropping, or best-effort-only substitution replaces the
+pump join. The guarantee is an orderly backend drain while the transport
+remains available; it cannot guarantee that a disconnected or destroyed
+webview processes an event.
 
-**Ownership.** The engine owns subscription state and delivery tasks; the
-desktop shell owns only the transport binding (channel emission per
-§10). Every delivery task has the engine as its named owner and
-is joined or aborted at shutdown per document 01 §8 rule 4 — no orphaned
-subscription task is permitted by this lifecycle.
+**Ownership.** The engine owns subscription state, ids, and terminal
+sequence semantics. The desktop shell owns the transport binding
+(`araiguma/event` emission) and the per-subscription delivery pump tasks,
+including their shutdown registry. Pumps are joined at shutdown; no
+orphaned subscription task survives the lifecycle. The live driver keeps
+its existing bounded shutdown timeout, while the pump drain itself has no
+timeout.
 
 Reconnection: IPC transports do not survive process restarts; a
 reconnecting frontend resubscribes (first envelope = snapshot) and may

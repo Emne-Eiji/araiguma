@@ -88,6 +88,13 @@ pub struct SubscribeWatchResponse {
     pub subscription_id: String,
 }
 
+/// The `unsubscribe_watch` acknowledgement (document 04 §9).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelledResponse {
+    pub subscription_id: String,
+}
+
 /// Register a live subscription only when the monitor is ready, re-checking
 /// after registration. On any failure the registration is removed again, so a
 /// rejected subscription never leaves an active registration or pump.
@@ -122,7 +129,9 @@ async fn recheck_and_abort_on_failure(state: &AppState, id: &str) -> Result<(), 
         .or_else(|| monitoring_readiness_error(state.monitoring_status()));
     if let Some(error) = failure {
         let mut engine = state.engine.lock().await;
-        let _ = engine.unsubscribe(id);
+        // The id was never returned to a client, so this is not a user
+        // cancellation: no terminal event and no session tombstone.
+        engine.abort_subscription(id);
         return Err(error);
     }
     Ok(())
@@ -131,10 +140,14 @@ async fn recheck_and_abort_on_failure(state: &AppState, id: &str) -> Result<(), 
 #[tauri::command]
 pub async fn subscribe_watch(window: WebviewWindow) -> Result<SubscribeWatchResponse, IpcError> {
     let state = window.app_handle().state::<AppState>().inner().clone();
+    // Hold admission through pump registration: shutdown cannot terminate and
+    // drain before this subscription's delivery task has a named owner.
+    let _admission = state.admission_guard().await;
     let (id, rx) = admit_watch_subscription(&state).await?;
     // Start forwarding only after admission succeeded: a rejected subscription
     // never spawns a pump.
-    driver::pump(window, state.engine.clone(), id.clone(), rx);
+    let task = driver::pump(window, state.engine.clone(), id.clone(), rx);
+    state.set_subscription_task(id.clone(), task);
     Ok(SubscribeWatchResponse {
         subscription_id: id,
     })
@@ -144,17 +157,29 @@ pub async fn subscribe_watch(window: WebviewWindow) -> Result<SubscribeWatchResp
 pub async fn unsubscribe_watch(
     state: State<'_, AppState>,
     subscription_id: String,
-) -> Result<(), IpcError> {
+) -> Result<CancelledResponse, IpcError> {
+    cancel_watch_subscription(state.inner(), &subscription_id).await
+}
+
+/// Cancel one subscription through the owned engine. The response carries
+/// the id the caller cancelled; a repeated cancellation of the same issued id
+/// is idempotent and produces no second terminal event.
+async fn cancel_watch_subscription(
+    state: &AppState,
+    subscription_id: &str,
+) -> Result<CancelledResponse, IpcError> {
     state.ensure_running()?;
     state
         .engine
         .lock()
         .await
-        .unsubscribe(&subscription_id)
+        .unsubscribe(subscription_id)
         .map_err(|_| {
             IpcError::invalid_request("The subscription id is not valid for this session.")
         })?;
-    Ok(())
+    Ok(CancelledResponse {
+        subscription_id: subscription_id.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -162,6 +187,7 @@ mod tests {
     use super::*;
     use crate::ipc_error::IpcErrorCode;
     use crate::paths::XdgPaths;
+    use araiguma_engine::Engine;
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -169,6 +195,31 @@ mod tests {
         AppState::new(XdgPaths {
             config_dir: PathBuf::from("/tmp/config/araiguma"),
             state_dir: PathBuf::from("/tmp/state/araiguma"),
+        })
+    }
+
+    fn state_with_empty_engine() -> AppState {
+        AppState::with_engine(
+            XdgPaths {
+                config_dir: PathBuf::from("/tmp/config/araiguma"),
+                state_dir: PathBuf::from("/tmp/state/araiguma"),
+            },
+            Engine::new(Vec::new()),
+        )
+    }
+
+    /// The desktop crate does not depend on `uuid`; this validates the wire
+    /// shape it must pass through (RFC 4122 version 4, canonical text).
+    fn is_uuid_v4(value: &str) -> bool {
+        let bytes = value.as_bytes();
+        if bytes.len() != 36 {
+            return false;
+        }
+        bytes.iter().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            14 => *byte == b'4',
+            19 => matches!(*byte, b'8' | b'9' | b'a' | b'b'),
+            _ => byte.is_ascii_hexdigit(),
         })
     }
 
@@ -272,19 +323,73 @@ mod tests {
             0,
             "a rejected subscription must not leave a registration behind"
         );
+        assert_eq!(
+            state.subscription_task_count(),
+            0,
+            "a rejected subscription must not leave a pump behind"
+        );
     }
 
     #[tokio::test]
     async fn a_ready_monitor_admits_a_watch() {
-        let state = state();
+        let state = state_with_empty_engine();
         state.set_monitoring_status(MonitoringStatus::Running);
 
-        let (id, _rx) = admit_watch_subscription(&state)
+        let (id, mut rx) = admit_watch_subscription(&state)
             .await
             .expect("ready monitoring admits the watch");
 
-        assert!(id.starts_with("araiguma-sub-"));
+        assert!(is_uuid_v4(&id), "subscription id is not a UUID v4: {id}");
+        let opening = rx.recv().await.expect("opening snapshot");
+        assert_eq!(opening.event, araiguma_engine::EnvelopeKind::Snapshot);
+        assert_eq!(opening.subscription_id.as_deref(), Some(id.as_str()));
         assert_eq!(state.engine.lock().await.subscriber_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_watch_returns_the_contract_acknowledgement() {
+        let state = state_with_empty_engine();
+        state.set_monitoring_status(MonitoringStatus::Running);
+        let (id, mut rx) = admit_watch_subscription(&state)
+            .await
+            .expect("admitted watch");
+        while rx.try_recv().is_ok() {}
+
+        let response = cancel_watch_subscription(&state, &id)
+            .await
+            .expect("cancelled");
+        assert_eq!(response.subscription_id, id);
+        let value = serde_json::to_value(&response).expect("serialize response");
+        assert_eq!(value, json!({ "subscriptionId": id }));
+
+        let terminal = rx.recv().await.expect("terminal event");
+        assert_eq!(terminal.event, araiguma_engine::EnvelopeKind::Ended);
+        assert_eq!(terminal.subscription_id.as_deref(), Some(id.as_str()));
+
+        let repeated = cancel_watch_subscription(&state, &id)
+            .await
+            .expect("repeated cancellation is idempotent");
+        assert_eq!(repeated.subscription_id, id);
+        assert!(
+            rx.try_recv().is_err(),
+            "a repeated cancellation must not queue a second terminal event"
+        );
+        assert_eq!(state.engine.lock().await.subscriber_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_unknown_or_malformed_ids_is_an_invalid_request() {
+        let state = state_with_empty_engine();
+
+        let error = cancel_watch_subscription(&state, "11111111-1111-4111-8111-111111111111")
+            .await
+            .expect_err("never-issued id rejected");
+        assert_eq!(error.code, IpcErrorCode::InvalidRequest);
+
+        let error = cancel_watch_subscription(&state, "araiguma-sub-1")
+            .await
+            .expect_err("malformed id rejected");
+        assert_eq!(error.code, IpcErrorCode::InvalidRequest);
     }
 
     #[test]
